@@ -1,0 +1,29 @@
+#pragma once
+#include <d3d11.h>
+
+#include <memory>
+
+// Post-processing chain, HDR scene -> back buffer:
+//   SSAO (from depth) -> god rays (sun shafts, occlusion from depth) -> bloom (downsample/upsample chain)
+//   -> underwater distortion/tint -> exposure + ACES tonemap + colour grading + vignette -> FXAA -> crosshair.
+// Apply() is called with FrameCB bound at b0 and samplers s0-s4 bound (see common.hlsli). It owns all
+// other state, and must unbind every SRV/RTV it bound before returning (the Renderer re-binds the HDR
+// texture as a render target next frame). Shaders: shaders/post_*.hlsl.
+class PostProcess
+{
+public:
+    PostProcess();
+    ~PostProcess();
+    bool Init(ID3D11Device* device, int width, int height);
+    void Resize(ID3D11Device* device, int width, int height);
+    bool ReloadShaders(ID3D11Device* device);
+    // hdrScene: R16G16B16A16_FLOAT final scene colour. depth: R32_FLOAT view of the scene depth buffer
+    // (includes water). backBuffer: sRGB-encoded output target (R8G8B8A8_UNORM_SRGB view), size = width x height.
+    void Apply(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* hdrScene, ID3D11ShaderResourceView* depth,
+               ID3D11RenderTargetView* backBuffer);
+    void Shutdown();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m;
+};
