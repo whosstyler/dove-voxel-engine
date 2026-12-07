@@ -683,7 +683,8 @@ void Game::BuildFrame(FrameParams& fp, float realTime, float fps, float frameMs)
     fp.dimension = m_dimension;
     fp.seasonPhase = m_calendar.SeasonPhase();
     fp.snowCover = m_snowCover;
-    fp.fog = FogAmount(m_region, m_calendar.timeOfDay, m_weather->Rain());
+    // no dawn mist / weather fog underground (it piles up as height fog far below sea level)
+    fp.fog = m_region == Region::Caves ? 0.0f : FogAmount(m_region, m_calendar.timeOfDay, m_weather->Rain());
     fp.heat = m_heat;
     fp.damageFlash = m_stats.hurtFlash;
     fp.region = m_region;
