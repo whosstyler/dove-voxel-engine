@@ -61,6 +61,7 @@ struct Climate
     float mnt = 0.0f;     // mountain influence 0..1
     float riverN = 1.0f;  // |river noise|, ~0 at a river's centre line
     float channel = 0.0f; // > 0 inside a river channel
+    float swamp = 0.0f;   // 0..1 swamp weight (low flat ground at sea level)
 };
 
 struct LakeInfo
@@ -118,12 +119,35 @@ struct FeatureEntry
     CellFeatures data;
 };
 
-bool IsPlant(BlockId b) { return GetBlockInfo(b).render == RenderType::Cross; }
+// Cross plants and flat ground cover (petals, lily pads): trees and boulders may overwrite them.
+bool IsPlant(BlockId b)
+{
+    RenderType r = GetBlockInfo(b).render;
+    return r == RenderType::Cross || r == RenderType::Flat;
+}
 bool IsLeaves(BlockId b)
 {
-    return b == BlockId::OakLeaves || b == BlockId::BirchLeaves || b == BlockId::SpruceLeaves;
+    const BlockInfo& i = GetBlockInfo(b);
+    return i.render == RenderType::Cutout && i.waving;
 }
-bool IsLog(BlockId b) { return b == BlockId::OakLog || b == BlockId::BirchLog || b == BlockId::SpruceLog; }
+bool IsLog(BlockId b)
+{
+    switch (b)
+    {
+    case BlockId::OakLog:
+    case BlockId::BirchLog:
+    case BlockId::SpruceLog:
+    case BlockId::CherryLog:
+    case BlockId::AcaciaLog:
+    case BlockId::FallenLogX:
+    case BlockId::FallenLogZ: return true;
+    default: return false;
+    }
+}
+bool IsGrassy(BlockId b)
+{
+    return b == BlockId::Grass || b == BlockId::AutumnGrass || b == BlockId::DryGrass || b == BlockId::SwampGrass;
+}
 
 // Writes feature blocks clipped to one chunk (features are evaluated for every chunk they reach).
 struct Writer
@@ -158,7 +182,12 @@ struct Writer
     {
         if (!In(x, y, z)) return;
         BlockId b = Get(x, y, z);
-        if (b == BlockId::Grass || b == BlockId::SnowyGrass) c.Set(x - x0, y, z - z0, BlockId::Dirt);
+        if (IsGrassy(b) || b == BlockId::SnowyGrass) c.Set(x - x0, y, z - z0, BlockId::Dirt);
+    }
+    // Plant (vines, mushrooms...) only into empty air.
+    void Plant(int x, int y, int z, BlockId id)
+    {
+        if (In(x, y, z) && Get(x, y, z) == BlockId::Air) c.Set(x - x0, y, z - z0, id);
     }
 };
 } // namespace
@@ -179,6 +208,11 @@ const char* BiomeName(Biome b)
     case Biome::SnowyPeaks: return "Snowy Peaks";
     case Biome::River: return "River";
     case Biome::Lake: return "Lake";
+    case Biome::CherryGrove: return "Cherry Grove";
+    case Biome::AutumnForest: return "Autumn Forest";
+    case Biome::FlowerMeadow: return "Flower Meadow";
+    case Biome::Swamp: return "Swamp";
+    case Biome::Savanna: return "Savanna";
     default: return "?";
     }
 }
@@ -193,13 +227,13 @@ struct WorldGen::Impl
           nJag(SubSeed(s, 5)), nHills(SubSeed(s, 6)), nDetail(SubSeed(s, 7)), nTemp(SubSeed(s, 8)),
           nHumid(SubSeed(s, 9)), nTerrace(SubSeed(s, 10)), nRiver(SubSeed(s, 11)), nRiverWarp(SubSeed(s, 12)),
           nLakeShore(SubSeed(s, 13)), nPatch(SubSeed(s, 14)), nForest(SubSeed(s, 15)), nCaveA(SubSeed(s, 16)),
-          nCaveB(SubSeed(s, 17)), nCheese(SubSeed(s, 18)), nOver(SubSeed(s, 19))
+          nCaveB(SubSeed(s, 17)), nCheese(SubSeed(s, 18)), nOver(SubSeed(s, 19)), nVar(SubSeed(s, 20)), nSwamp(SubSeed(s, 21))
     {
     }
 
     uint32_t seed;
     Noise nWarp, nCont, nEro, nPV, nJag, nHills, nDetail, nTemp, nHumid, nTerrace, nRiver, nRiverWarp, nLakeShore,
-        nPatch, nForest, nCaveA, nCaveB, nCheese, nOver;
+        nPatch, nForest, nCaveA, nCaveB, nCheese, nOver, nVar, nSwamp;
 
     // Water features per feature cell (pure function of the seed; cached because all 64 chunks of a cell
     // and their neighbours need them). Two generations: lookups promote, the old one is dropped wholesale.
@@ -213,6 +247,8 @@ struct WorldGen::Impl
     ColumnSample Sample(int x, int z, LakeCache& cache) const;
     Surface ChooseSurface(const ColumnSample& s, int x, int z, int slope) const;
     float TreeDensity(const ColumnSample& s, int x, int z) const;
+    // Biome variant fields (~[-1, 1], ragged edges): v1 picks cherry (< 0) / autumn (> 0) forests, v2 flower meadows.
+    void Variants(float x, float z, float& v1, float& v2) const;
 
     std::shared_ptr<FeatureEntry> Features(const ChunkCoord& cell) const;
     void ComputeCellFeatures(const ChunkCoord& cell, CellFeatures& out) const;
@@ -276,6 +312,20 @@ float WorldGen::Impl::TerrainHeight(float x, float z, Climate& c) const
         float t = f - fi;
         float tt = 0.12f * t + 0.88f * SmoothStep(0.62f, 0.9f, t);
         h = Lerp(h, 60.0f + (fi + tt) * step, tmask);
+    }
+
+    // Swamps: coastal lowlands (hot-ish, humid) are flattened to just around sea level, so shallow pools fill the
+    // dips and the rest is mud flats a block or two above the water. Static water only (sea-level sources).
+    {
+        float swampN = nSwamp.Fbm2(x / 380.0f, z / 380.0f, 2) * 1.8f;
+        c.swamp = SmoothStep(0.0f, 0.18f, swampN) * SmoothStep(-0.01f, 0.08f, c.cont) * SmoothStep(0.45f, 0.28f, c.cont) *
+                  SmoothStep(-0.16f, 0.0f, c.temp) * SmoothStep(0.6f, 0.4f, c.temp) *
+                  SmoothStep(-0.3f, -0.05f, c.humid) * (1.0f - c.mnt);
+        if (c.swamp > 0.001f)
+        {
+            float target = static_cast<float>(SEA_LEVEL) + 3.4f * nDetail.Fbm2(x / 24.0f + 17.0f, z / 24.0f - 9.0f, 2) + 0.2f;
+            h = Lerp(h, target, c.swamp);
+        }
     }
 
     // Rivers: where |noise| ~ 0. A channel below sea level (so it fills with sea-level water and joins
@@ -412,9 +462,13 @@ ColumnSample WorldGen::Impl::Sample(int x, int z, LakeCache& cache) const
     if (lakeWater)
         s.biome = Biome::Lake;
     else if (s.waterTop >= 0)
-        s.biome = (c.channel > 0.3f || c.cont > -0.02f) ? Biome::River : Biome::Ocean;
+        s.biome = (c.swamp > 0.5f && c.channel < 0.3f) ? Biome::Swamp
+                  : (c.channel > 0.3f || c.cont > -0.02f) ? Biome::River
+                                                          : Biome::Ocean;
     else if (s.height >= snowLine)
         s.biome = Biome::SnowyPeaks;
+    else if (c.swamp > 0.5f)
+        s.biome = Biome::Swamp;
     else if (s.height <= SEA_LEVEL + 2 && c.cont < 0.03f)
         s.biome = c.temp < -0.4f ? Biome::SnowyTaiga : Biome::Beach;
     else if (c.mnt > 0.45f && s.height > 100)
@@ -426,11 +480,34 @@ ColumnSample WorldGen::Impl::Sample(int x, int z, LakeCache& cache) const
     else if (c.temp > 0.26f && c.humid < -0.06f)
         s.biome = Biome::Desert;
     else if (c.humid > 0.1f)
+    {
         s.biome = c.temp < 0.02f ? Biome::BirchForest : Biome::Forest;
+        float v1, v2;
+        Variants(fx, fz, v1, v2);
+        if (v1 < -0.30f)
+            s.biome = Biome::CherryGrove;
+        else if (v1 > 0.34f)
+            s.biome = Biome::AutumnForest;
+    }
     else
+    {
         s.biome = Biome::Plains;
+        float v1, v2;
+        Variants(fx, fz, v1, v2);
+        if (c.temp > 0.14f)
+            s.biome = Biome::Savanna;
+        else if (v2 > 0.22f)
+            s.biome = Biome::FlowerMeadow;
+    }
     s.frozen = s.waterTop >= 0 && c.temp < -0.45f;
     return s;
+}
+
+void WorldGen::Impl::Variants(float x, float z, float& v1, float& v2) const
+{
+    float ragged = 0.1f * nDetail.Simplex2(x / 8.0f + 5.0f, z / 8.0f - 3.0f);
+    v1 = nVar.Fbm2(x / 300.0f, z / 300.0f, 2) * 1.8f + ragged;
+    v2 = nVar.Fbm2(x / 240.0f + 713.0f, z / 240.0f - 311.0f, 2) * 1.8f + ragged;
 }
 
 Surface WorldGen::Impl::ChooseSurface(const ColumnSample& s, int x, int z, int slope) const
@@ -441,7 +518,13 @@ Surface WorldGen::Impl::ChooseSurface(const ColumnSample& s, int x, int z, int s
 
     if (s.waterTop > s.height) // under water
     {
-        if (s.biome == Biome::Ocean)
+        if (s.biome == Biome::Swamp) // dark muddy bottoms make the shallow water look murky
+        {
+            f.top = patch < -0.45f ? BlockId::Clay : BlockId::Mud;
+            f.filler = BlockId::Dirt;
+            f.fillerDepth = 2;
+        }
+        else if (s.biome == Biome::Ocean)
         {
             if (s.height < SEA_LEVEL - 12)
                 f.top = patch > 0.35f ? BlockId::Sand : BlockId::Gravel;
@@ -509,6 +592,15 @@ Surface WorldGen::Impl::ChooseSurface(const ColumnSample& s, int x, int z, int s
         }
         f.top = BlockId::SnowyGrass;
         return f;
+    case Biome::Swamp:
+        if (slope >= 4)
+        {
+            f.top = f.filler = BlockId::Stone;
+            return f;
+        }
+        f.top = (s.height <= SEA_LEVEL + 1 || patch > 0.3f) ? BlockId::Mud : BlockId::SwampGrass;
+        f.fillerDepth = 2;
+        return f;
     default: break;
     }
 
@@ -523,7 +615,9 @@ Surface WorldGen::Impl::ChooseSurface(const ColumnSample& s, int x, int z, int s
         f.top = f.filler = BlockId::Sand;
         return f;
     }
-    f.top = BlockId::Grass;
+    f.top = s.biome == Biome::AutumnForest ? BlockId::AutumnGrass
+            : s.biome == Biome::Savanna    ? BlockId::DryGrass
+                                           : BlockId::Grass;
     return f;
 }
 
@@ -537,6 +631,11 @@ float WorldGen::Impl::TreeDensity(const ColumnSample& s, int x, int z) const
     case Biome::Taiga: return 0.4f + 0.45f * forest;
     case Biome::SnowyTaiga: return 0.22f + 0.3f * forest;
     case Biome::Plains: return forest > 0.8f ? 0.25f : 0.03f;
+    case Biome::CherryGrove: return 0.36f + 0.3f * forest;
+    case Biome::AutumnForest: return 0.5f + 0.4f * forest;
+    case Biome::Swamp: return 0.14f + 0.22f * forest;
+    case Biome::Savanna: return forest > 0.5f ? 0.07f : 0.015f;
+    case Biome::FlowerMeadow: return forest > 0.85f ? 0.05f : 0.004f;
     case Biome::Mountains: return s.height < 140 ? 0.2f * forest : 0.0f;
     default: return 0.0f;
     }
@@ -1179,7 +1278,28 @@ namespace
 {
 float HashF(uint32_t h, int a, int b, int c) { return Hash01(HashInts(h, a, b, c)); }
 
-void PlaceOakLike(Writer& w, int x, int y, int z, uint32_t h, BlockId log, BlockId leaves, int trunkMin, int trunkMax)
+// Leaf choice of a tree: one block type, or a per-block hashed mix (autumn maples, mostly one colour).
+struct LeafPal
+{
+    BlockId b[5];
+    int n;
+};
+LeafPal PalOf(BlockId l) { return {{l, l, l, l, l}, 1}; }
+BlockId PickLeaf(const LeafPal& p, uint32_t h, int x, int y, int z)
+{
+    return p.n <= 1 ? p.b[0] : p.b[HashInts(h ^ 0x1EAF, x, y, z) % static_cast<uint32_t>(p.n)];
+}
+LeafPal MaplePal(uint32_t h)
+{
+    static const BlockId cols[3] = {BlockId::MapleLeavesOrange, BlockId::MapleLeavesRed, BlockId::MapleLeavesYellow};
+    int m = static_cast<int>(Hash32(h ^ 0xAA7) % 3);
+    BlockId a = cols[m];
+    return {{a, a, a, cols[(m + 1) % 3], cols[(m + 2) % 3]}, 5};
+}
+
+// Vines hang from the lowest canopy layer of an oak-like tree (swamps).
+void PlaceOakLike(Writer& w, int x, int y, int z, uint32_t h, BlockId log, const LeafPal& pal, int trunkMin, int trunkMax,
+                  bool vines = false)
 {
     int trunk = trunkMin + static_cast<int>(Hash32(h ^ 0x51) % static_cast<uint32_t>(trunkMax - trunkMin + 1));
     int top = y + trunk - 1;
@@ -1192,14 +1312,27 @@ void PlaceOakLike(Writer& w, int x, int y, int z, uint32_t h, BlockId log, Block
             {
                 bool corner = std::abs(dx) == r && std::abs(dz) == r;
                 if (corner && (layer == 3 || HashF(h, dx, yy - y, dz) < 0.5f)) continue;
-                w.Leaf(x + dx, yy, z + dz, leaves);
+                w.Leaf(x + dx, yy, z + dz, PickLeaf(pal, h, x + dx, yy, z + dz));
+            }
+    }
+    if (vines)
+    {
+        // Only below the surely-present leaves of the lowest layer (radius 2 without its corners).
+        for (int dz = -2; dz <= 2; ++dz)
+            for (int dx = -2; dx <= 2; ++dx)
+            {
+                if (std::abs(dx) == 2 && std::abs(dz) == 2) continue;
+                uint32_t vh = HashInts(h, dx, dz, 0x71E);
+                if (Hash01(vh) >= 0.33f) continue;
+                int len = 1 + static_cast<int>((vh >> 8) % 4);
+                for (int k = 1; k <= len; ++k) w.Plant(x + dx, top - 2 - k, z + dz, BlockId::Vines);
             }
     }
     for (int yy = y; yy <= top; ++yy) w.Log(x, yy, z, log);
     w.Ground(x, y - 1, z);
 }
 
-void LeafBlob(Writer& w, float cx, float cy, float cz, float r, float ry, uint32_t h, BlockId leaves)
+void LeafBlob(Writer& w, float cx, float cy, float cz, float r, float ry, uint32_t h, const LeafPal& pal)
 {
     int ri = static_cast<int>(r), ryi = static_cast<int>(ry);
     int bx = static_cast<int>(std::floor(cx)), by = static_cast<int>(std::floor(cy)), bz = static_cast<int>(std::floor(cz));
@@ -1209,11 +1342,11 @@ void LeafBlob(Writer& w, float cx, float cy, float cz, float r, float ry, uint32
             {
                 float d = static_cast<float>(dx * dx + dz * dz) / (r * r) + static_cast<float>(dy * dy) / (ry * ry);
                 if (d > 1.0f + 0.25f * (HashF(h, bx + dx, by + dy, bz + dz) - 0.5f)) continue;
-                w.Leaf(bx + dx, by + dy, bz + dz, leaves);
+                w.Leaf(bx + dx, by + dy, bz + dz, PickLeaf(pal, h, bx + dx, by + dy, bz + dz));
             }
 }
 
-void PlaceBigOak(Writer& w, int x, int y, int z, uint32_t h)
+void PlaceBigOak(Writer& w, int x, int y, int z, uint32_t h, const LeafPal& pal, BlockId log = BlockId::OakLog)
 {
     int trunk = 8 + static_cast<int>(Hash32(h ^ 0xB16) % 4);
     int top = y + trunk - 1;
@@ -1229,12 +1362,12 @@ void PlaceBigOak(Writer& w, int x, int y, int z, uint32_t h)
             ex = x + static_cast<int>(std::lround(std::cos(a) * t));
             ez = z + static_cast<int>(std::lround(std::sin(a) * t));
             ey = by + t / 2;
-            w.Log(ex, ey, ez, BlockId::OakLog);
+            w.Log(ex, ey, ez, log);
         }
-        LeafBlob(w, ex + 0.5f, ey + 1.0f, ez + 0.5f, 2.2f, 1.6f, h + b, BlockId::OakLeaves);
+        LeafBlob(w, ex + 0.5f, ey + 1.0f, ez + 0.5f, 2.2f, 1.6f, h + b, pal);
     }
-    LeafBlob(w, x + 0.5f, top + 1.0f, z + 0.5f, 2.8f, 2.0f, h ^ 0x70B, BlockId::OakLeaves);
-    for (int yy = y; yy <= top; ++yy) w.Log(x, yy, z, BlockId::OakLog);
+    LeafBlob(w, x + 0.5f, top + 1.0f, z + 0.5f, 2.8f, 2.0f, h ^ 0x70B, pal);
+    for (int yy = y; yy <= top; ++yy) w.Log(x, yy, z, log);
     w.Ground(x, y - 1, z);
 }
 
@@ -1260,6 +1393,152 @@ void PlaceSpruce(Writer& w, int x, int y, int z, uint32_t h)
         }
     }
     for (int yy = y; yy <= top; ++yy) w.Log(x, yy, z, BlockId::SpruceLog);
+    w.Ground(x, y - 1, z);
+}
+
+// Tall layered conifer (15-19 blocks, widening to radius 4) with a ragged tier edge.
+void PlaceGiantSpruce(Writer& w, int x, int y, int z, uint32_t h)
+{
+    int trunk = 15 + static_cast<int>(Hash32(h ^ 0x5E) % 5);
+    int top = y + trunk - 1;
+    int leafStart = y + 4 + static_cast<int>(Hash32(h ^ 0x5F) % 2);
+    w.Leaf(x, top + 1, z, BlockId::SpruceLeaves);
+    for (int yy = top; yy >= leafStart; --yy)
+    {
+        int k = top - yy;
+        int r = std::min(4, 1 + k / 3);
+        if (k % 3 == 2 && r > 1) r -= 1; // tier step
+        float lim = static_cast<float>(r * r) + 0.5f * static_cast<float>(r);
+        for (int dz = -r; dz <= r; ++dz)
+            for (int dx = -r; dx <= r; ++dx)
+            {
+                float d2 = static_cast<float>(dx * dx + dz * dz);
+                if (d2 > lim || (d2 > lim - 1.0f && r > 2 && HashF(h, dx, yy - y, dz) < 0.35f)) continue;
+                w.Leaf(x + dx, yy, z + dz, BlockId::SpruceLeaves);
+            }
+    }
+    for (int yy = y; yy <= top; ++yy) w.Log(x, yy, z, BlockId::SpruceLog);
+    w.Ground(x, y - 1, z);
+}
+
+// Round-crowned tree with a big canopy and two side lobes (maples).
+void PlaceRoundTree(Writer& w, int x, int y, int z, uint32_t h, BlockId log, const LeafPal& pal, int trunkMin, int trunkMax,
+                    float radius)
+{
+    int trunk = trunkMin + static_cast<int>(Hash32(h ^ 0x52) % static_cast<uint32_t>(trunkMax - trunkMin + 1));
+    int top = y + trunk - 1;
+    LeafBlob(w, x + 0.5f, top + 1.0f, z + 0.5f, radius, 2.4f, h ^ 0x3A, pal);
+    for (int b = 0; b < 2; ++b)
+    {
+        float a = Hash01(HashInts(h, b, 11)) * 2.0f * PI;
+        int ox = static_cast<int>(std::lround(std::cos(a) * 2.0f)), oz = static_cast<int>(std::lround(std::sin(a) * 2.0f));
+        w.Log(x + ox / 2, top - 1, z + oz / 2, log); // short limb under the lobe
+        LeafBlob(w, x + ox + 0.5f, top - 0.5f, z + oz + 0.5f, 2.2f, 1.7f, h + b, pal);
+    }
+    for (int yy = y; yy <= top; ++yy) w.Log(x, yy, z, log);
+    w.Ground(x, y - 1, z);
+}
+
+// Cherry: short trunk that forks into 2-3 limbs, each carrying a pink cloud, plus a wide crown.
+void PlaceCherry(Writer& w, int x, int y, int z, uint32_t h)
+{
+    const LeafPal pal = PalOf(BlockId::CherryLeaves);
+    int trunk = 4 + static_cast<int>(Hash32(h ^ 0x53) % 3);
+    int forkY = y + trunk - 2, top = y + trunk - 1;
+    int limbs = 2 + static_cast<int>(Hash32(h ^ 0x54) % 2);
+    float a0 = Hash01(Hash32(h ^ 0x55)) * 2.0f * PI;
+    for (int b = 0; b < limbs; ++b)
+    {
+        float a = a0 + static_cast<float>(b) * 2.0f * PI / static_cast<float>(limbs) + 0.5f * (HashF(h, b, 7, 7) - 0.5f);
+        int ex = x, ez = z, ey = forkY;
+        for (int t = 1; t <= 2; ++t)
+        {
+            ex = x + static_cast<int>(std::lround(std::cos(a) * t));
+            ez = z + static_cast<int>(std::lround(std::sin(a) * t));
+            ey = forkY + t;
+            w.Log(ex, ey, ez, BlockId::CherryLog);
+        }
+        LeafBlob(w, ex + 0.5f, ey + 1.0f, ez + 0.5f, 2.6f, 1.8f, h + b, pal);
+    }
+    LeafBlob(w, x + 0.5f, top + 1.0f, z + 0.5f, 3.2f, 2.0f, h ^ 0xC4E, pal);
+    for (int yy = y; yy <= top; ++yy) w.Log(x, yy, z, BlockId::CherryLog);
+    w.Ground(x, y - 1, z);
+}
+
+// Willow: leaning-free trunk, a drooping dome and curtains of leaves / vines hanging from its rim.
+void PlaceWillow(Writer& w, int x, int y, int z, uint32_t h)
+{
+    const LeafPal pal = PalOf(BlockId::WillowLeaves);
+    int trunk = 6 + static_cast<int>(Hash32(h ^ 0x56) % 3);
+    int top = y + trunk - 1;
+    LeafBlob(w, x + 0.5f, top + 1.0f, z + 0.5f, 3.3f, 1.8f, h ^ 0x57, pal);
+    // A solid disc below the dome anchors the hanging strands (radius <= 3 keeps the tree within TREE_REACH).
+    for (int dz = -3; dz <= 3; ++dz)
+        for (int dx = -3; dx <= 3; ++dx)
+        {
+            int d2 = dx * dx + dz * dz;
+            if (d2 > 11) continue;
+            w.Leaf(x + dx, top, z + dz, BlockId::WillowLeaves);
+            if (d2 < 6) continue;
+            uint32_t sh = HashInts(h, dx, dz, 0xC0);
+            if (Hash01(sh) >= 0.36f) continue;
+            int len = 2 + static_cast<int>((sh >> 8) % 5);
+            for (int k = 1; k <= len; ++k)
+            {
+                int sx = x + dx, sy = top - k, sz = z + dz;
+                if (w.In(sx, sy, sz))
+                {
+                    BlockId b = w.Get(sx, sy, sz);
+                    if (b != BlockId::Air && !IsPlant(b)) break; // the column ends at whatever solid / water is below
+                }
+                w.Leaf(sx, sy, sz, (k == len && Hash01(sh >> 3) < 0.6f) ? BlockId::Vines : BlockId::WillowLeaves);
+            }
+        }
+    for (int yy = y; yy <= top; ++yy) w.Log(x, yy, z, BlockId::OakLog);
+    w.Ground(x, y - 1, z);
+}
+
+// Acacia: a trunk that bends sideways twice and ends in a flat umbrella canopy; sometimes a second limb.
+void PlaceAcacia(Writer& w, int x, int y, int z, uint32_t h)
+{
+    const LeafPal pal = PalOf(BlockId::AcaciaLeaves);
+    int trunk = 5 + static_cast<int>(Hash32(h ^ 0x58) % 3);
+    int dir = static_cast<int>(Hash32(h ^ 0x59) % 4);
+    int bendAt = 3 + static_cast<int>(Hash32(h ^ 0x5A) % 2);
+    int cx = x, cz = z;
+    for (int k = 0; k < trunk; ++k)
+    {
+        if (k >= bendAt && (k - bendAt) % 2 == 0)
+        {
+            cx += DX4[dir];
+            cz += DZ4[dir];
+        }
+        w.Log(cx, y + k, cz, BlockId::AcaciaLog);
+    }
+    int top = y + trunk - 1;
+    for (int dz = -3; dz <= 3; ++dz)
+        for (int dx = -3; dx <= 3; ++dx)
+        {
+            int d2 = dx * dx + dz * dz;
+            if (d2 <= 8) w.Leaf(cx + dx, top + 1, cz + dz, BlockId::AcaciaLeaves);
+            if (d2 <= 4) w.Leaf(cx + dx, top + 2, cz + dz, BlockId::AcaciaLeaves);
+            if (d2 <= 8 && d2 > 4 && HashF(h, dx, dz, 0xAC) < 0.5f) w.Leaf(cx + dx, top, cz + dz, BlockId::AcaciaLeaves);
+        }
+    if (Hash01(Hash32(h ^ 0x5B1)) < 0.45f) // second, lower limb the other way
+    {
+        int d2dir = dir ^ 1;
+        int bx = x, bz = z, by = y + bendAt;
+        for (int t = 1; t <= 2; ++t)
+        {
+            bx += DX4[d2dir];
+            bz += DZ4[d2dir];
+            by += 1;
+            w.Log(bx, by, bz, BlockId::AcaciaLog);
+        }
+        for (int dz = -2; dz <= 2; ++dz)
+            for (int dx = -2; dx <= 2; ++dx)
+                if (dx * dx + dz * dz <= 5) w.Leaf(bx + dx, by + 1, bz + dz, BlockId::AcaciaLeaves);
+    }
     w.Ground(x, y - 1, z);
 }
 } // namespace
@@ -1515,6 +1794,36 @@ void WorldGen::Impl::Generate(Chunk& chunk) const
             }
         }
 
+    // ---- Cave decoration: moss patches, mushrooms and glowing mushrooms on cave floors. Plants are "open" cells for
+    //      the water rules, and caves never reach feature water, so this cannot disturb the pre-simulated streams. ----
+    for (int lz = 0; lz < CHUNK_SIZE_Z; ++lz)
+        for (int lx = 0; lx < CHUNK_SIZE_X; ++lx)
+        {
+            const int yMax = std::min(C(lx, lz).height - 4, caveCeil[lz * CHUNK_SIZE_X + lx] - 1);
+            for (int y = 6; y <= yMax; ++y)
+            {
+                if (chunk.Get(lx, y, lz) != BlockId::Air) continue;
+                BlockId below = chunk.Get(lx, y - 1, lz);
+                if (below != BlockId::Stone && below != BlockId::MossyStone) continue;
+                const int x = x0 + lx, z = z0 + lz;
+                const uint32_t ch = HashInts(seed, x, y, z ^ 0xCA7E);
+                if (below == BlockId::Stone &&
+                    nPatch.Simplex2(static_cast<float>(x + y * 3) / 7.0f + 21.0f, static_cast<float>(z - y * 2) / 7.0f) > 0.3f)
+                {
+                    chunk.Set(lx, y - 1, lz, BlockId::MossyStone);
+                    below = BlockId::MossyStone;
+                }
+                const bool mossy = below == BlockId::MossyStone;
+                const float r = Hash01(ch);
+                const float pGlow = (mossy ? 0.06f : 0.012f) * (y < 60 ? 1.5f : 0.6f);
+                const float pShroom = mossy ? 0.08f : 0.02f;
+                if (r < pGlow)
+                    chunk.Set(lx, y, lz, BlockId::GlowMushroom);
+                else if (r < pGlow + pShroom)
+                    chunk.Set(lx, y, lz, Hash01(Hash32(ch)) < 0.5f ? BlockId::MushroomRed : BlockId::MushroomBrown);
+            }
+        }
+
     // ---- Trees (cross-chunk: candidates from the padded area, blocks clipped to this chunk) ----
     Writer w{chunk, x0, z0};
     auto slopeAt = [&](int lx, int lz) {
@@ -1522,6 +1831,11 @@ void WorldGen::Impl::Generate(Chunk& chunk) const
         for (int d = 0; d < 4; ++d) sl = std::max(sl, std::abs(H - C(lx + DX4[d], lz + DZ4[d]).height));
         return sl;
     };
+    auto treeGround = [](BlockId g) {
+        return IsGrassy(g) || g == BlockId::SnowyGrass || g == BlockId::Dirt || g == BlockId::Mud;
+    };
+    const LeafPal oakPal = PalOf(BlockId::OakLeaves);
+    const LeafPal birchPal = PalOf(BlockId::BirchLeaves);
     for (int gz = FloorDiv(z0 - TREE_REACH, TREE_CELL); gz <= FloorDiv(z0 + 15 + TREE_REACH, TREE_CELL); ++gz)
         for (int gx = FloorDiv(x0 - TREE_REACH, TREE_CELL); gx <= FloorDiv(x0 + 15 + TREE_REACH, TREE_CELL); ++gx)
         {
@@ -1532,7 +1846,8 @@ void WorldGen::Impl::Generate(Chunk& chunk) const
             if (lx < -TREE_REACH || lx > 15 + TREE_REACH || lz < -TREE_REACH || lz > 15 + TREE_REACH) continue;
             const ColumnSample& s = C(lx, lz);
             if (Hash01(Hash32(h ^ 0xA53)) >= TreeDensity(s, ox, oz)) continue;
-            if (s.waterTop >= 0 || s.height <= SEA_LEVEL + 1 || s.height > 200) continue;
+            // Swamp land lies right at sea level; elsewhere low banks stay treeless.
+            if (s.waterTop >= 0 || s.height <= (s.biome == Biome::Swamp ? SEA_LEVEL : SEA_LEVEL + 1) || s.height > 200) continue;
             if (footprint[(lz + PAD) * GRID + lx + PAD]) continue;
             // Trunk from H+1, leaves from H+2 out to TREE_REACH, everything below H+21.
             if (waterNear(ox, oz, SEE_R, s.height + 1, s.height + 21) ||
@@ -1540,33 +1855,116 @@ void WorldGen::Impl::Generate(Chunk& chunk) const
                 continue;
             int slope = slopeAt(lx, lz);
             if (slope > 2) continue;
-            BlockId ground = ChooseSurface(s, ox, oz, slope).top;
-            if (ground != BlockId::Grass && ground != BlockId::SnowyGrass && ground != BlockId::Dirt) continue;
+            if (!treeGround(ChooseSurface(s, ox, oz, slope).top)) continue;
             int y = s.height + 1;
             float r = Hash01(Hash32(h ^ 0x7E1));
             switch (s.biome)
             {
             case Biome::Forest:
                 if (r < 0.3f)
-                    PlaceOakLike(w, ox, y, oz, h, BlockId::BirchLog, BlockId::BirchLeaves, 5, 7);
-                else if (r < 0.38f)
-                    PlaceBigOak(w, ox, y, oz, h);
+                    PlaceOakLike(w, ox, y, oz, h, BlockId::BirchLog, birchPal, 5, 7);
+                else if (r < 0.42f)
+                    PlaceBigOak(w, ox, y, oz, h, oakPal);
                 else
-                    PlaceOakLike(w, ox, y, oz, h, BlockId::OakLog, BlockId::OakLeaves, 4, 6);
+                    PlaceOakLike(w, ox, y, oz, h, BlockId::OakLog, oakPal, 4, 6);
                 break;
             case Biome::BirchForest:
                 if (r < 0.85f)
-                    PlaceOakLike(w, ox, y, oz, h, BlockId::BirchLog, BlockId::BirchLeaves, 5, 7);
+                    PlaceOakLike(w, ox, y, oz, h, BlockId::BirchLog, birchPal, 5, 7);
                 else
-                    PlaceOakLike(w, ox, y, oz, h, BlockId::OakLog, BlockId::OakLeaves, 4, 6);
+                    PlaceOakLike(w, ox, y, oz, h, BlockId::OakLog, oakPal, 4, 6);
                 break;
             case Biome::Plains:
                 if (r < 0.3f)
-                    PlaceBigOak(w, ox, y, oz, h);
+                    PlaceBigOak(w, ox, y, oz, h, oakPal);
                 else
-                    PlaceOakLike(w, ox, y, oz, h, BlockId::OakLog, BlockId::OakLeaves, 4, 6);
+                    PlaceOakLike(w, ox, y, oz, h, BlockId::OakLog, oakPal, 4, 6);
+                break;
+            case Biome::FlowerMeadow:
+                if (r < 0.5f)
+                    PlaceOakLike(w, ox, y, oz, h, BlockId::BirchLog, birchPal, 5, 7);
+                else
+                    PlaceOakLike(w, ox, y, oz, h, BlockId::OakLog, oakPal, 4, 6);
+                break;
+            case Biome::CherryGrove: PlaceCherry(w, ox, y, oz, h); break;
+            case Biome::AutumnForest:
+            {
+                const LeafPal maple = MaplePal(h);
+                if (r < 0.2f)
+                    PlaceBigOak(w, ox, y, oz, h, maple);
+                else if (r < 0.6f)
+                    PlaceRoundTree(w, ox, y, oz, h, BlockId::OakLog, maple, 5, 7, 3.2f);
+                else if (r < 0.85f)
+                    PlaceOakLike(w, ox, y, oz, h, BlockId::OakLog, maple, 4, 6);
+                else
+                    PlaceOakLike(w, ox, y, oz, h, BlockId::BirchLog, PalOf(BlockId::MapleLeavesYellow), 5, 7);
+                break;
+            }
+            case Biome::Swamp:
+                if (r < 0.5f)
+                    PlaceWillow(w, ox, y, oz, h);
+                else
+                    PlaceOakLike(w, ox, y, oz, h, BlockId::OakLog, oakPal, 4, 6, true);
+                break;
+            case Biome::Savanna: PlaceAcacia(w, ox, y, oz, h); break;
+            case Biome::Taiga:
+            case Biome::SnowyTaiga:
+                if (r < 0.1f)
+                    PlaceGiantSpruce(w, ox, y, oz, h);
+                else
+                    PlaceSpruce(w, ox, y, oz, h);
                 break;
             default: PlaceSpruce(w, ox, y, oz, h); break;
+            }
+        }
+
+    // ---- Fallen logs: 3-5 oak logs lying along X or Z that follow the ground (all-or-nothing, decided from the
+    //      padded columns so every chunk the log touches agrees) ----
+    constexpr int LOG_CELL = 13;
+    constexpr int LOG_REACH = 2;
+    for (int gz = FloorDiv(z0 - LOG_REACH, LOG_CELL); gz <= FloorDiv(z0 + 15 + LOG_REACH, LOG_CELL); ++gz)
+        for (int gx = FloorDiv(x0 - LOG_REACH, LOG_CELL); gx <= FloorDiv(x0 + 15 + LOG_REACH, LOG_CELL); ++gx)
+        {
+            uint32_t h = HashInts(seed, gx, gz, 0x106);
+            int ox = gx * LOG_CELL + static_cast<int>(h % LOG_CELL);
+            int oz = gz * LOG_CELL + static_cast<int>((h >> 8) % LOG_CELL);
+            int lx = ox - x0, lz = oz - z0;
+            if (lx < -LOG_REACH || lx > 15 + LOG_REACH || lz < -LOG_REACH || lz > 15 + LOG_REACH) continue;
+            float p = 0.0f;
+            switch (C(lx, lz).biome)
+            {
+            case Biome::Forest:
+            case Biome::BirchForest:
+            case Biome::Taiga:
+            case Biome::Swamp: p = 0.3f; break;
+            case Biome::AutumnForest: p = 0.35f; break;
+            case Biome::CherryGrove: p = 0.15f; break;
+            default: break;
+            }
+            if (Hash01(Hash32(h ^ 0xF01)) >= p) continue;
+            const bool alongX = ((h >> 20) & 1) != 0;
+            const int len = 3 + static_cast<int>((h >> 21) % 3);
+            bool ok = true;
+            int prevH = -1000;
+            for (int i = 0; i < len && ok; ++i)
+            {
+                const int cx = ox + (alongX ? i - len / 2 : 0), cz = oz + (alongX ? 0 : i - len / 2);
+                const int clx = cx - x0, clz = cz - z0;
+                const ColumnSample& cs = C(clx, clz);
+                const int sl = slopeAt(clx, clz);
+                ok = cs.waterTop < 0 && cs.height >= (cs.biome == Biome::Swamp ? SEA_LEVEL : SEA_LEVEL + 2) &&
+                     !footprint[(clz + PAD) * GRID + clx + PAD] && sl <= 2 && treeGround(ChooseSurface(cs, cx, cz, sl).top) &&
+                     std::abs(cs.height - prevH) <= 1 && !waterNear(cx, cz, SEE_R, cs.height + 1, cs.height + 3);
+                prevH = cs.height;
+            }
+            if (!ok) continue;
+            for (int i = 0; i < len; ++i)
+            {
+                const int cx = ox + (alongX ? i - len / 2 : 0), cz = oz + (alongX ? 0 : i - len / 2);
+                const int gy = C(cx - x0, cz - z0).height + 1;
+                w.Log(cx, gy, cz, alongX ? BlockId::FallenLogX : BlockId::FallenLogZ);
+                if (Hash01(HashInts(h, i, 3)) < 0.3f)
+                    w.Plant(cx, gy + 1, cz, Hash01(HashInts(h, i, 4)) < 0.5f ? BlockId::MushroomBrown : BlockId::MushroomRed);
             }
         }
 
@@ -1587,8 +1985,10 @@ void WorldGen::Impl::Generate(Chunk& chunk) const
             case Biome::BirchForest:
             case Biome::Taiga:
             case Biome::SnowyTaiga:
+            case Biome::AutumnForest:
             case Biome::Mountains: p = 0.35f; break;
             case Biome::Plains: p = 0.12f; break;
+            case Biome::Savanna: p = 0.1f; break;
             default: break;
             }
             if (Hash01(Hash32(h ^ 0xB01)) >= p) continue;
@@ -1609,39 +2009,147 @@ void WorldGen::Impl::Generate(Chunk& chunk) const
                     }
         }
 
-    // ---- Ground cover: tall grass, flowers, cacti (single-column, this chunk only) ----
+    // ---- Ground cover (single column, this chunk only). Everything here is a cross plant or a flat quad, i.e. an
+    //      "open" cell for the water rules, and only goes into empty air, so streams are never touched. ----
+    // Bank column (top at y) with water within two columns that is at most one block below its top.
+    auto nearWater = [&](int lx, int lz, int y) {
+        for (int dz = -2; dz <= 2; ++dz)
+            for (int dx = -2; dx <= 2; ++dx)
+            {
+                if (dx == 0 && dz == 0) continue;
+                const ColumnSample& n = C(lx + dx, lz + dz);
+                if (n.waterTop > n.height && n.waterTop >= y - 1) return true;
+            }
+        return false;
+    };
     for (int lz = 0; lz < CHUNK_SIZE_Z; ++lz)
         for (int lx = 0; lx < CHUNK_SIZE_X; ++lx)
         {
             const ColumnSample& s = C(lx, lz);
-            int y = s.height + 1;
-            if (y >= CHUNK_HEIGHT - 4 || chunk.Get(lx, y, lz) != BlockId::Air) continue;
-            BlockId top = chunk.Get(lx, s.height, lz);
-            int x = x0 + lx, z = z0 + lz;
-            uint32_t h = HashInts(seed, x, z, 0x9A55);
-            float r = Hash01(h);
-            if (top == BlockId::Grass)
+            const int x = x0 + lx, z = z0 + lz;
+            const float fx = static_cast<float>(x), fz = static_cast<float>(z);
+            const uint32_t h = HashInts(seed, x, z, 0x9A55);
+            const float r = Hash01(h);
+
+            if (s.waterTop >= 0) // lily pads on calm lakes and swamp pools (never on flowing feature water)
             {
-                float grass = 0.1f;
+                const int wy = s.waterTop;
+                if (s.frozen || wy - s.height < 1 || wy + 1 >= CHUNK_HEIGHT - 4) continue;
+                if (s.biome != Biome::Lake && s.biome != Biome::Swamp) continue;
+                if (chunk.Get(lx, wy, lz) != BlockId::Water || chunk.GetMeta(lx, wy, lz) != 0 ||
+                    chunk.Get(lx, wy + 1, lz) != BlockId::Air)
+                    continue;
+                float patch = nPatch.Simplex2(fx / 13.0f + 70.0f, fz / 13.0f - 20.0f);
+                float p = patch > 0.2f ? (s.biome == Biome::Swamp ? 0.3f : 0.2f) : 0.01f;
+                if (r < p) chunk.Set(lx, wy + 1, lz, BlockId::LilyPad);
+                continue;
+            }
+
+            const int y = s.height + 1;
+            if (y >= CHUNK_HEIGHT - 4 || chunk.Get(lx, y, lz) != BlockId::Air) continue;
+            const BlockId top = chunk.Get(lx, s.height, lz);
+            auto put = [&](BlockId b) { chunk.Set(lx, y, lz, b); };
+            const bool grassy = IsGrassy(top);
+
+            // Reed beds on river / lake / swamp banks.
+            if ((grassy || top == BlockId::Sand || top == BlockId::Mud || top == BlockId::Dirt || top == BlockId::Clay) &&
+                s.biome != Biome::Beach)
+            {
+                float clump = nPatch.Simplex2(fx / 7.0f + 130.0f, fz / 7.0f + 31.0f);
+                if (clump > -0.1f && r < (s.biome == Biome::Swamp ? 0.38f : 0.26f) && nearWater(lx, lz, s.height))
+                {
+                    const int n = 1 + static_cast<int>((h >> 12) % 3);
+                    for (int k = 0; k < n; ++k)
+                    {
+                        if (chunk.Get(lx, y + k, lz) != BlockId::Air) break;
+                        chunk.Set(lx, y + k, lz, k == n - 1 ? BlockId::ReedsTop : BlockId::Reeds);
+                    }
+                    continue;
+                }
+            }
+
+            if (grassy)
+            {
+                const float forest01 = 0.5f + 0.5f * nForest.Simplex2(fx / 110.0f, fz / 110.0f); // dark, dense woods
+                float pGrass = 0.1f, pFern = 0.0f, pBush = 0.0f, pMush = 0.0f;
+                BlockId grassBlock = BlockId::TallGrass;
+                bool flowers = true;
                 switch (s.biome)
                 {
-                case Biome::Plains: grass = 0.32f; break;
-                case Biome::Forest: grass = 0.18f; break;
-                case Biome::BirchForest: grass = 0.22f; break;
-                case Biome::Taiga: grass = 0.12f; break;
-                case Biome::Mountains: grass = 0.08f; break;
+                case Biome::Plains: pGrass = 0.32f; break;
+                case Biome::FlowerMeadow: pGrass = 0.12f; break;
+                case Biome::Forest:
+                    pGrass = 0.18f;
+                    pFern = 0.05f;
+                    pBush = 0.015f;
+                    pMush = 0.004f + 0.012f * forest01 * forest01;
+                    break;
+                case Biome::BirchForest:
+                    pGrass = 0.22f;
+                    pFern = 0.03f;
+                    pBush = 0.012f;
+                    pMush = 0.004f;
+                    break;
+                case Biome::Taiga:
+                    pGrass = 0.12f;
+                    pFern = 0.12f;
+                    pBush = 0.02f;
+                    pMush = 0.008f;
+                    break;
+                case Biome::Mountains:
+                    pGrass = 0.08f;
+                    pFern = 0.03f;
+                    break;
+                case Biome::CherryGrove:
+                    pGrass = 0.08f;
+                    pFern = 0.02f;
+                    break;
+                case Biome::AutumnForest:
+                    pGrass = 0.08f;
+                    pFern = 0.05f;
+                    pBush = 0.03f;
+                    pMush = 0.012f;
+                    break;
+                case Biome::Swamp:
+                    pGrass = 0.25f;
+                    pFern = 0.1f;
+                    pBush = 0.03f;
+                    pMush = 0.02f;
+                    flowers = false;
+                    break;
+                case Biome::Savanna:
+                    grassBlock = BlockId::DryTallGrass;
+                    pGrass = 0.42f;
+                    flowers = false;
+                    break;
                 default: break;
                 }
-                float patch = nPatch.Simplex2(static_cast<float>(x) / 19.0f - 40.0f, static_cast<float>(z) / 19.0f);
-                if (patch > 0.4f && r < 0.16f)
+                const bool meadow = s.biome == Biome::FlowerMeadow;
+                const float patch = nPatch.Simplex2(fx / 19.0f - 40.0f, fz / 19.0f);
+                if (flowers && (meadow ? r < 0.3f + 0.25f * (0.5f + 0.5f * patch) : (patch > 0.4f && r < 0.16f)))
                 {
-                    bool red = nPatch.Simplex2(static_cast<float>(x) / 40.0f, static_cast<float>(z) / 40.0f + 90.0f) > 0.0f;
-                    if (Hash01(Hash32(h ^ 0xF1)) < 0.25f) red = !red;
-                    chunk.Set(lx, y, lz, red ? BlockId::FlowerRed : BlockId::FlowerYellow);
+                    // Flower type follows a clumpy field (one kind per patch), with some random strays.
+                    static const BlockId kinds[6] = {BlockId::FlowerRed, BlockId::FlowerYellow, BlockId::Cornflower,
+                                                     BlockId::Daisy,     BlockId::Allium,       BlockId::Tulip};
+                    float n = nPatch.Simplex2(fx / 28.0f, fz / 28.0f + 90.0f);
+                    int idx = std::clamp(static_cast<int>((0.5f + 0.5f * n) * 6.0f), 0, 5);
+                    uint32_t fh = Hash32(h ^ 0xF1);
+                    if (Hash01(fh) < (meadow ? 0.45f : 0.2f)) idx = static_cast<int>((fh >> 8) % 6);
+                    put(kinds[idx]);
                 }
-                else if (r < grass)
-                    chunk.Set(lx, y, lz, BlockId::TallGrass);
+                else if (s.biome == Biome::CherryGrove && Hash01(Hash32(h ^ 0x9E7)) < 0.2f + 0.2f * patch)
+                    put(BlockId::PinkPetals);
+                else if (r < pGrass)
+                    put(grassBlock);
+                else if (r < pGrass + pFern)
+                    put(BlockId::Fern);
+                else if (r < pGrass + pFern + pBush)
+                    put(BlockId::Bush);
+                else if (r < pGrass + pFern + pBush + pMush)
+                    put(Hash01(Hash32(h ^ 0x3E)) < 0.5f ? BlockId::MushroomRed : BlockId::MushroomBrown);
             }
+            else if (top == BlockId::Mud && s.biome == Biome::Swamp && r < 0.05f)
+                put(Hash01(Hash32(h ^ 0x3E)) < 0.5f ? BlockId::MushroomRed : BlockId::MushroomBrown);
             else if (top == BlockId::Sand && s.biome == Biome::Desert && r < 0.006f &&
                      !footprint[(lz + PAD) * GRID + lx + PAD] && !waterNear(x, z, SEE_R, y, y + 4))
             {
@@ -1656,6 +2164,45 @@ void WorldGen::Impl::Generate(Chunk& chunk) const
                 }
                 if (clear)
                     for (int k = 0; k < height; ++k) chunk.Set(lx, y + k, lz, BlockId::Cactus);
+            }
+        }
+
+    // ---- Vines hanging down cliff faces in wet biomes (many more next to waterfalls). The vine goes into the air
+    //      cells of the low column next to the wall, hanging from the lip. ----
+    for (int lz = 0; lz < CHUNK_SIZE_Z; ++lz)
+        for (int lx = 0; lx < CHUNK_SIZE_X; ++lx)
+        {
+            const ColumnSample& s = C(lx, lz);
+            if (s.waterTop >= 0) continue;
+            for (int d = 0; d < 4; ++d)
+            {
+                const int wlx = lx + DX4[d], wlz = lz + DZ4[d];
+                const ColumnSample& wall = C(wlx, wlz);
+                const int drop = wall.height - s.height;
+                if (drop < 4 || wall.waterTop >= 0 || wall.height > 130 || wall.humidity < 0.0f) continue;
+                switch (wall.biome)
+                {
+                case Biome::Forest:
+                case Biome::BirchForest:
+                case Biome::CherryGrove:
+                case Biome::AutumnForest:
+                case Biome::Swamp:
+                case Biome::Taiga:
+                case Biome::Mountains: break;
+                default: continue;
+                }
+                const int wx = x0 + wlx, wz = z0 + wlz;
+                const uint32_t vh = HashInts(seed, wx, wz, 0x71E5 + d);
+                const float roll = Hash01(vh);
+                if (roll >= 0.4f) continue;
+                if (roll >= 0.06f && !waterNear(wx, wz, 10, wall.height - 30, wall.height + 4)) continue;
+                const int len = 2 + static_cast<int>((vh >> 8) % static_cast<uint32_t>(std::min(8, drop - 1)));
+                for (int k = 0; k < len; ++k)
+                {
+                    const int yy = wall.height - k;
+                    if (yy <= s.height) break;
+                    if (chunk.Get(lx, yy, lz) == BlockId::Air) chunk.Set(lx, yy, lz, BlockId::Vines);
+                }
             }
         }
 }

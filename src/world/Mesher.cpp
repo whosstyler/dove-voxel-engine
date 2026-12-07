@@ -39,6 +39,7 @@ enum Kind : uint8_t
     K_OPAQUE,
     K_CUTOUT,
     K_CROSS,
+    K_FLAT,
     K_WATER
 };
 
@@ -64,6 +65,7 @@ struct Tables
     uint8_t leaves[256] = {};   // cutout + waving
     uint8_t waving[256] = {};
     uint8_t foliage[256] = {};  // BlockInfo::foliageFaces
+    uint8_t fullHeight[256] = {}; // BlockInfo::fullHeight (cross plants spanning the block)
     uint8_t tex[256][6] = {};
     int faceOff[6] = {};        // flat scratch-index offset of the neighbour in each face direction
     int vtxOff[6][4][4] = {};   // per face/corner: offsets of {face-side cell, side1, side2, corner} cells
@@ -77,12 +79,14 @@ struct Tables
             kind[id] = b.render == RenderType::Opaque   ? K_OPAQUE
                        : b.render == RenderType::Cutout ? K_CUTOUT
                        : b.render == RenderType::Cross  ? K_CROSS
+                       : b.render == RenderType::Flat   ? K_FLAT
                        : b.render == RenderType::Water  ? K_WATER
                                                         : K_NONE;
             opaque[id] = b.opaque ? 1 : 0;
             emission[id] = b.emission;
             waving[id] = b.waving ? 1 : 0;
             foliage[id] = b.foliageFaces;
+            fullHeight[id] = b.fullHeight ? 1 : 0;
             leaves[id] = (b.render == RenderType::Cutout && b.waving) ? 1 : 0;
             atten[id] = (leaves[id] || b.render == RenderType::Water) ? 1 : 0;
             for (int f = 0; f < 6; ++f) tex[id][f] = static_cast<uint8_t>(b.tex[f]);
@@ -378,19 +382,22 @@ inline uint32_t HashPos(int x, int y, int z)
 // Position/size are hashed from the world position; WAVING_PLANT is set on the two top vertices only.
 void EmitCross(const Ctx& c, MeshBuffers& buf, BlockId id, int i, int lx, int ly, int lz)
 {
-    uint32_t h = HashPos(static_cast<int>(c.ox) + lx, ly, static_cast<int>(c.oz) + lz);
+    // Full-height plants (vines, reeds) stack: same jitter for every block of a column, no random height.
+    const bool full = c.tb.fullHeight[static_cast<int>(id)] != 0;
+    uint32_t h = HashPos(static_cast<int>(c.ox) + lx, full ? 0 : ly, static_cast<int>(c.oz) + lz);
     float r0 = static_cast<float>(h & 255u) / 255.0f;
     float r1 = static_cast<float>((h >> 8) & 255u) / 255.0f;
     float r2 = static_cast<float>((h >> 16) & 255u) / 255.0f;
     float r3 = static_cast<float>((h >> 24) & 255u) / 255.0f;
-    float cx = c.ox + static_cast<float>(lx) + 0.5f + (r0 - 0.5f) * 0.3f;
-    float cz = c.oz + static_cast<float>(lz) + 0.5f + (r1 - 0.5f) * 0.3f;
-    float half = 0.45f * (0.85f + 0.3f * r2); // half extent along each of x and z
-    float height = 0.8f + 0.2f * r3;
+    float cx = c.ox + static_cast<float>(lx) + 0.5f + (r0 - 0.5f) * (full ? 0.2f : 0.3f);
+    float cz = c.oz + static_cast<float>(lz) + 0.5f + (r1 - 0.5f) * (full ? 0.2f : 0.3f);
+    float half = (full ? 0.5f : 0.45f) * (0.85f + 0.3f * r2); // half extent along each of x and z
+    float height = full ? 1.0f : 0.8f + 0.2f * r3;
     float y0 = static_cast<float>(ly);
 
     uint32_t tex = c.tb.tex[static_cast<int>(id)][FACE_POS_Y];
-    bool waving = c.tb.waving[static_cast<int>(id)] != 0;
+    // The top vertices sway; a plant with another full-height plant above it would tear away from it.
+    bool waving = c.tb.waving[static_cast<int>(id)] != 0 && !(full && c.tb.fullHeight[c.ids[i + LAYER]]);
     uint32_t sky = c.sky[i], blk = c.blk[i];
     uint32_t topFlags = waving ? VFLAG_WAVING_PLANT : 0;
     uint32_t extraBits = VBIT_PLANT | (c.tb.foliage[static_cast<int>(id)] ? VBIT_FOLIAGE : 0u);
@@ -415,6 +422,41 @@ void EmitCross(const Ctx& c, MeshBuffers& buf, BlockId id, int i, int lx, int ly
         }
         PushQuad(buf, v, false);
     }
+}
+
+// Flat plant (lily pad, petals): one horizontal quad on the block floor, turned by a hashed angle. Lily pads rest
+// just above a source water surface (0.889), petals just above the ground. Normal index is +Y; no plant bit (it is
+// not a cross plant), but foliage variation applies.
+void EmitFlat(const Ctx& c, MeshBuffers& buf, BlockId id, int i, int lx, int ly, int lz)
+{
+    uint32_t h = HashPos(static_cast<int>(c.ox) + lx, ly, static_cast<int>(c.oz) + lz);
+    float r0 = static_cast<float>(h & 255u) / 255.0f;
+    float r1 = static_cast<float>((h >> 8) & 255u) / 255.0f;
+    float r2 = static_cast<float>((h >> 16) & 255u) / 255.0f;
+    const bool lily = id == BlockId::LilyPad;
+    float cx = c.ox + static_cast<float>(lx) + 0.5f + (r0 - 0.5f) * 0.25f;
+    float cz = c.oz + static_cast<float>(lz) + 0.5f + (r1 - 0.5f) * 0.25f;
+    float y = static_cast<float>(ly) + (lily ? -0.095f : 0.02f);
+    float half = lily ? 0.46f : 0.5f;
+    float ang = r2 * 6.2831853f;
+    float ca = std::cos(ang) * half, sa = std::sin(ang) * half;
+    // Corners 0..3 bottom-left, top-left, top-right, bottom-right of the texture.
+    const float ux[4] = {-1, -1, 1, 1}, uz[4] = {-1, 1, 1, -1};
+    uint32_t tex = c.tb.tex[static_cast<int>(id)][FACE_POS_Y];
+    uint32_t sky = c.sky[i], blk = c.blk[i];
+    uint32_t extraBits = c.tb.foliage[static_cast<int>(id)] ? VBIT_FOLIAGE : 0u;
+    ChunkVertex v[4];
+    for (int k = 0; k < 4; ++k)
+    {
+        v[k].pos[0] = cx + ux[k] * ca - uz[k] * sa;
+        v[k].pos[1] = y;
+        v[k].pos[2] = cz + ux[k] * sa + uz[k] * ca;
+        v[k].uv[0] = kCornerUV[k][0];
+        v[k].uv[1] = kCornerUV[k][1];
+        v[k].flow[0] = v[k].flow[1] = 0.0f;
+        v[k].packed = PackVertex(FACE_POS_Y, 3, tex, 0u, sky, blk) | extraBits;
+    }
+    PushQuad(buf, v, false);
 }
 
 // ---- Water ----
@@ -657,6 +699,10 @@ void BuildChunkMesh(const MeshInput& input, ChunkMesh& out)
 
                 case K_CROSS:
                     EmitCross(c, out.cutout, static_cast<BlockId>(id), i, x, y, z);
+                    break;
+
+                case K_FLAT:
+                    EmitFlat(c, out.cutout, static_cast<BlockId>(id), i, x, y, z);
                     break;
 
                 case K_WATER:

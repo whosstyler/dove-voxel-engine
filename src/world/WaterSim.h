@@ -44,7 +44,8 @@ inline int ClassifyBlock(BlockId id, uint8_t meta)
 {
     if (id == BlockId::Water) return meta & (WATER_LEVEL_MASK | WATER_FALLING);
     if (id == BlockId::Air) return OPEN;
-    return GetBlockInfo(id).render == RenderType::Cross ? OPEN : SOLID;
+    RenderType r = GetBlockInfo(id).render;
+    return (r == RenderType::Cross || r == RenderType::Flat) ? OPEN : SOLID;
 }
 
 // A drop: water entering (x,y,z) could continue downwards.

@@ -301,6 +301,25 @@ void Player::SetPose(const Vec3& feet, float yaw, float pitch, bool flying)
     m_vel = Vec3();
 }
 
+void Player::PushEvent(PlayerEventType type, BlockId block, const Vec3& pos, float strength)
+{
+    PlayerEvent& e = m_events[m_eventCount % EVENT_RING];
+    e.type = type;
+    e.block = block;
+    e.pos = pos;
+    e.strength = strength;
+    ++m_eventCount;
+}
+
+int Player::CopyEventsSince(uint32_t& cursor, PlayerEvent* out, int maxCount) const
+{
+    if (m_eventCount - cursor > static_cast<uint32_t>(EVENT_RING)) cursor = m_eventCount - EVENT_RING;
+    int n = 0;
+    while (cursor != m_eventCount && n < maxCount)
+        out[n++] = m_events[cursor++ % EVENT_RING];
+    return n;
+}
+
 BlockId Player::HeldBlock() const { return g_hotbar[m_slot]; }
 BlockId Player::HotbarBlock(int slot) const { return g_hotbar[(slot % 9 + 9) % 9]; }
 
@@ -313,6 +332,7 @@ Vec3 Player::EyePosition() const
         eye.y += std::sin(m_bobPhase * 2.0f) * 0.035f * m_bobAmount;
         eye += right * (std::cos(m_bobPhase) * 0.04f * m_bobAmount);
     }
+    eye.y -= m_landDip;
     return eye;
 }
 
@@ -367,6 +387,7 @@ void Player::Update(World& world, ParticleSystem& particles, const InputState& i
     m_sprinting = input.keyDown[KEY_CONTROL] && moving && (!sneak || m_flying);
 
     // ---- Physics (skipped while our own column hasn't streamed in) ----
+    const float vyStart = m_vel.y; // falling speed going into this frame (for landing sounds)
     bool columnLoaded = world.IsBlockLoaded(FloorToInt(m_pos.x), FloorToInt(m_pos.z));
     if (!columnLoaded)
     {
@@ -434,7 +455,11 @@ void Player::Update(World& world, ParticleSystem& particles, const InputState& i
 
             // Splash on entering water at speed.
             if (ws.touching && !m_inWater && !m_flying && m_vel.y < -3.0f)
+            {
                 particles.SpawnSplash(Vec3(m_pos.x, ws.topY, m_pos.z), Saturate(-m_vel.y / 14.0f));
+                PushEvent(PlayerEventType::Splash, BlockId::Water, Vec3(m_pos.x, ws.topY, m_pos.z),
+                          Saturate(-m_vel.y / 14.0f));
+            }
             m_inWater = ws.touching;
 
             // ---- Collision: Y, then X, then Z ----
@@ -472,12 +497,41 @@ void Player::Update(World& world, ParticleSystem& particles, const InputState& i
     // ---- FOV / bobbing ----
     float hspeed = std::sqrt(m_vel.x * m_vel.x + m_vel.z * m_vel.z);
     float fovTarget = BASE_FOV + ((m_sprinting && hspeed > 1.0f) ? SPRINT_FOV_BONUS : 0.0f);
-    m_fov = Approach(m_fov, fovTarget, 8.0f, dt);
+    m_fov = Approach(m_fov, fovTarget, fovTarget > m_fov ? 5.0f : 3.5f, dt); // eases in faster than out
 
     bool bobbing = m_onGround && !m_flying && !m_inWater && hspeed > 0.5f;
     m_bobAmount = Approach(m_bobAmount, bobbing ? Saturate(hspeed / 4.5f) : 0.0f, 10.0f, dt);
     if (bobbing) m_bobPhase += hspeed * dt * 2.2f;
     if (m_bobPhase > 2000.0f * PI) m_bobPhase -= 2000.0f * PI;
+
+    // ---- Sound events: footsteps, landing ----
+    if (columnLoaded)
+    {
+        bool grounded = m_onGround && !m_flying;
+        if (grounded && !m_prevOnGround && vyStart < -4.5f)
+        {
+            float s = Saturate((-vyStart - 4.5f) / 16.0f);
+            m_landDip = std::max(m_landDip, 0.05f + 0.16f * s);
+            PushEvent(PlayerEventType::Land, BlockId::Air, m_pos, 0.25f + 0.75f * s);
+        }
+        bool wading = m_inWater && !m_flying && hspeed > 0.4f;
+        if ((grounded && !m_inWater && hspeed > 0.5f) || wading)
+        {
+            m_stepAccum += hspeed * dt;
+            float stride = wading ? 1.3f : sneak ? 2.0f : m_sprinting ? 1.9f : 1.6f;
+            if (m_stepAccum >= stride)
+            {
+                m_stepAccum -= stride;
+                BlockId under = wading ? BlockId::Water
+                                       : world.GetBlock(FloorToInt(m_pos.x), FloorToInt(m_pos.y - 0.2f), FloorToInt(m_pos.z));
+                PushEvent(PlayerEventType::Footstep, under, m_pos, sneak ? 0.5f : m_sprinting ? 1.0f : 0.8f);
+            }
+        }
+        else if (hspeed <= 0.5f)
+            m_stepAccum = 0.5f * 1.6f; // first step after standing still comes a little sooner
+        m_prevOnGround = grounded;
+    }
+    m_landDip = Approach(m_landDip, 0.0f, 7.0f, dt);
 
     // ---- Targeting ----
     Vec3 eye = EyePosition();
@@ -505,6 +559,7 @@ void Player::Update(World& world, ParticleSystem& particles, const InputState& i
         {
             world.SetBlock(tx, ty, tz, BlockId::Air);
             particles.SpawnBlockBreak(tx, ty, tz, targetId);
+            PushEvent(PlayerEventType::Break, targetId, Vec3(tx + 0.5f, ty + 0.5f, tz + 0.5f), 1.0f);
         }
         m_breakCooldown = REPEAT_DELAY;
         return; // the target changed; wait for the next frame's raycast
@@ -535,5 +590,6 @@ void Player::Update(World& world, ParticleSystem& particles, const InputState& i
             if (overlap) return;
         }
         world.SetBlock(px, py, pz, held, 0); // water is placed as a source (meta 0)
+        PushEvent(PlayerEventType::Place, held, Vec3(px + 0.5f, py + 0.5f, pz + 0.5f), 1.0f);
     }
 }

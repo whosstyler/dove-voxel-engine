@@ -15,7 +15,8 @@
 // lakes in natural basins (mountain tarns may spill over their rim), biomes from temperature/humidity,
 // surface layers, caves (spaghetti + cheese + cliff undercuts), ores, bedrock, then features:
 // pre-simulated waterfalls (cliff springs, channels over cliff edges, lake spillways, plunge pools),
-// trees, boulders, cacti, grass and flowers.
+// trees (oaks, birches, spruces, cherries, maples, willows, acacias), fallen logs, boulders, cacti, grass, flowers,
+// ferns, mushrooms, reeds, lily pads, cliff vines and cave mushrooms.
 // ---------------------------------------------------------------------------------------------
 
 enum class Biome : uint8_t
@@ -32,6 +33,11 @@ enum class Biome : uint8_t
     SnowyPeaks,
     River,
     Lake,
+    CherryGrove,  // pink cherry trees, petals
+    AutumnForest, // orange / red / yellow maples
+    FlowerMeadow, // dense mixed flowers
+    Swamp,        // sea-level mud flats with shallow pools, willows, vines, lily pads
+    Savanna,      // dry grass, flat-topped acacias
     Count
 };
 

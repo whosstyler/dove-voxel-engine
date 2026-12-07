@@ -174,9 +174,8 @@ Col DirtColor(int x, int y, uint32_t seed = 3)
     return c;
 }
 
-Col GrassColor(int x, int y, uint32_t seed = 5)
+Col GrassColorP(const Col (&pal)[5], int x, int y, uint32_t seed)
 {
-    static const Col pal[] = {C(62, 112, 36), C(78, 133, 42), C(94, 152, 50), C(112, 170, 58), C(130, 186, 70)};
     float n = Contrast(Fbm(x, y, seed, 4), 2.0f);
     float f = Rand01(x, y, seed + 1);
     // Vertical blade-like streaks.
@@ -185,6 +184,11 @@ Col GrassColor(int x, int y, uint32_t seed = 5)
     Col c = StepRamp(pal, t, 6);
     if (Rand01(x, y, seed + 8) > 0.985f) c = Mix(c, C(168, 205, 90), 0.7f); // dry yellow tips
     return c;
+}
+Col GrassColor(int x, int y, uint32_t seed = 5)
+{
+    static const Col pal[] = {C(62, 112, 36), C(78, 133, 42), C(94, 152, 50), C(112, 170, 58), C(130, 186, 70)};
+    return GrassColorP(pal, x, y, seed);
 }
 
 Col SandColor(int x, int y, uint32_t seed = 7)
@@ -203,7 +207,7 @@ void PaintDirt(Img& im) { Fill(im, [](int x, int y) { return DirtColor(x, y); })
 void PaintGrassTop(Img& im) { Fill(im, [](int x, int y) { return GrassColor(x, y); }); }
 
 // Green overhang along the top with a ragged drip edge over a dirt body.
-void PaintGrassSide(Img& im)
+void PaintGrassSide(Img& im, const Col (&pal)[5])
 {
     for (int y = 0; y < S; ++y)
         for (int x = 0; x < S; ++x)
@@ -216,7 +220,7 @@ void PaintGrassSide(Img& im)
             Col c;
             if (y < depth)
             {
-                c = GrassColor(x, y, 5);
+                c = GrassColorP(pal, x, y, 5);
                 if (y == depth - 1) c = Scale(c, 0.78f); // shaded lip
             }
             else
@@ -226,6 +230,12 @@ void PaintGrassSide(Img& im)
             }
             im.Put(x, y, c);
         }
+}
+
+void PaintGrassSide(Img& im)
+{
+    static const Col pal[] = {C(62, 112, 36), C(78, 133, 42), C(94, 152, 50), C(112, 170, 58), C(130, 186, 70)};
+    PaintGrassSide(im, pal);
 }
 
 void PaintSand(Img& im) { Fill(im, [](int x, int y) { return SandColor(x, y); }); }
@@ -285,11 +295,9 @@ void PaintSpruceLogSide(Img& im)
     PaintBark(im, pal, 43);
 }
 
-void PaintOakLogTop(Img& im)
+void PaintLogTop(Img& im, const Col (&wood)[4], const Col (&bark)[3])
 {
-    static const Col wood[] = {C(150, 115, 66), C(172, 136, 80), C(190, 153, 94), C(205, 168, 108)};
-    static const Col bark[] = {C(58, 42, 24), C(84, 62, 36), C(106, 80, 48)};
-    Fill(im, [](int x, int y) {
+    Fill(im, [&](int x, int y) {
         float dx = x + 0.5f - 16.0f, dy = y + 0.5f - 16.0f;
         float edge = std::max(std::fabs(dx), std::fabs(dy));
         float wob = (Fbm(x, y, 71, 4) - 0.5f) * 2.0f;
@@ -302,14 +310,22 @@ void PaintOakLogTop(Img& im)
         return c;
     });
 }
+void PaintOakLogTop(Img& im)
+{
+    static const Col wood[] = {C(150, 115, 66), C(172, 136, 80), C(190, 153, 94), C(205, 168, 108)};
+    static const Col bark[] = {C(58, 42, 24), C(84, 62, 36), C(106, 80, 48)};
+    PaintLogTop(im, wood, bark);
+}
 
 // Leaves: clumpy holes with a leaf-vein texture. Hole pixels have alpha 0.
-void PaintLeaves(Img& im, const Col (&pal)[5], uint32_t seed, float holeThreshold, bool needles)
+// strands: long vertical clumps (hanging willow fronds) instead of round ones.
+void PaintLeaves(Img& im, const Col (&pal)[5], uint32_t seed, float holeThreshold, bool needles, bool strands = false)
 {
     for (int y = 0; y < S; ++y)
         for (int x = 0; x < S; ++x)
         {
-            float clump = VNoise(x + 0.5f, y + 0.5f, 8, 8, seed) * 0.6f + VNoise(x + 0.5f, y + 0.5f, 16, 16, seed + 2) * 0.4f;
+            float clump = strands ? VNoise(x + 0.5f, y + 0.5f, 16, 2, seed) * 0.6f + VNoise(x + 0.5f, y + 0.5f, 32, 4, seed + 2) * 0.4f
+                                  : VNoise(x + 0.5f, y + 0.5f, 8, 8, seed) * 0.6f + VNoise(x + 0.5f, y + 0.5f, 16, 16, seed + 2) * 0.4f;
             float f = Rand01(x, y, seed + 4);
             bool hole = clump + (f - 0.5f) * 0.28f < holeThreshold;
             if (hole)
@@ -525,7 +541,7 @@ void PaintBlade(Img& im, float x0, int height, float lean, float bend, Col dark,
     }
 }
 
-void PaintTallGrass(Img& im)
+void PaintTallGrassP(Img& im, Col darkA, Col darkB, Col lightA, Col lightB)
 {
     for (int b = 0; b < 11; ++b)
     {
@@ -534,13 +550,16 @@ void PaintTallGrass(Img& im)
         float lean = (Rand01(b, 2, 201) - 0.5f) * 0.45f;
         float bend = (Rand01(b, 3, 201) - 0.5f) * 0.05f;
         float v = Rand01(b, 4, 201);
-        Col dark = Mix(C(34, 80, 26), C(46, 100, 30), v);
-        Col light = Mix(C(104, 168, 52), C(146, 196, 70), v);
+        Col dark = Mix(darkA, darkB, v);
+        Col light = Mix(lightA, lightB, v);
         PaintBlade(im, x0, h, lean, bend, dark, light, b % 2 + 1);
     }
 }
+void PaintTallGrass(Img& im) { PaintTallGrassP(im, C(34, 80, 26), C(46, 100, 30), C(104, 168, 52), C(146, 196, 70)); }
 
-void PaintFlower(Img& im, Col petalDark, Col petalLight, Col centre, uint32_t seed)
+// lobes/radius shape the head: few wide lobes = poppy, many thin ones = daisy.
+void PaintFlower(Img& im, Col petalDark, Col petalLight, Col centre, uint32_t seed, float lobes = 5.0f, float radius = 5.4f,
+                 float amp = 1.1f, float centreR = 2.1f)
 {
     // A few grass blades at the base.
     for (int b = 0; b < 5; ++b)
@@ -567,9 +586,9 @@ void PaintFlower(Img& im, Col petalDark, Col petalLight, Col centre, uint32_t se
             float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
             float r = std::sqrt(dx * dx + dy * dy);
             float ang = std::atan2(dy, dx);
-            float petal = 5.4f + 1.1f * std::cos(ang * 5.0f + 0.4f);
+            float petal = radius + amp * std::cos(ang * lobes + 0.4f);
             if (r > petal) continue;
-            if (r < 2.1f)
+            if (r < centreR)
                 im.Put(x, y, Mix(centre, Scale(centre, 0.8f), Rand01(x, y, seed + 5)));
             else
             {
@@ -725,11 +744,433 @@ void PaintMossyStone(Img& im)
     });
 }
 
+// ================================================================================================ round 2
+void PaintCherryLeaves(Img& im)
+{
+    static const Col pal[] = {C(190, 92, 138), C(220, 126, 168), C(240, 156, 192), C(250, 188, 214), C(255, 218, 232)};
+    PaintLeaves(im, pal, 311, 0.30f, false);
+}
+void PaintMapleLeavesOrange(Img& im)
+{
+    static const Col pal[] = {C(150, 56, 14), C(188, 84, 18), C(222, 116, 26), C(240, 148, 40), C(250, 180, 70)};
+    PaintLeaves(im, pal, 321, 0.33f, false);
+}
+void PaintMapleLeavesRed(Img& im)
+{
+    static const Col pal[] = {C(100, 16, 20), C(140, 28, 26), C(176, 44, 30), C(206, 66, 36), C(230, 96, 48)};
+    PaintLeaves(im, pal, 322, 0.33f, false);
+}
+void PaintMapleLeavesYellow(Img& im)
+{
+    static const Col pal[] = {C(170, 120, 18), C(204, 156, 28), C(228, 186, 44), C(244, 210, 72), C(252, 230, 112)};
+    PaintLeaves(im, pal, 323, 0.33f, false);
+}
+void PaintWillowLeaves(Img& im)
+{
+    static const Col pal[] = {C(52, 96, 38), C(74, 120, 46), C(100, 146, 54), C(130, 170, 66), C(160, 192, 86)};
+    PaintLeaves(im, pal, 331, 0.40f, false, true);
+}
+void PaintAcaciaLeaves(Img& im)
+{
+    static const Col pal[] = {C(70, 114, 30), C(92, 140, 34), C(118, 166, 42), C(146, 188, 54), C(178, 206, 76)};
+    PaintLeaves(im, pal, 341, 0.36f, false);
+}
+
+void PaintCherryLogSide(Img& im)
+{
+    static const Col pal[] = {C(62, 42, 42), C(88, 60, 58), C(112, 80, 74), C(136, 102, 92), C(156, 122, 110)};
+    PaintBark(im, pal, 351);
+    // Pale horizontal lenticels, like real cherry bark.
+    for (int y = 0; y < S; ++y)
+    {
+        uint32_t h = Hash3(y, 0, 352);
+        if (h % 100 >= 24) continue;
+        int len = 3 + static_cast<int>((h >> 8) % 5), start = static_cast<int>((h >> 16) % S);
+        for (int i = 0; i < len; ++i) im.Put(Wrap(start + i, S), y, Mix(C(176, 140, 130), C(210, 176, 166), Rand01(i, y, 353)));
+    }
+}
+void PaintCherryLogTop(Img& im)
+{
+    static const Col wood[] = {C(206, 140, 130), C(222, 160, 150), C(234, 180, 170), C(244, 198, 190)};
+    static const Col bark[] = {C(78, 54, 54), C(104, 76, 72), C(128, 96, 90)};
+    PaintLogTop(im, wood, bark);
+}
+void PaintAcaciaLogSide(Img& im)
+{
+    static const Col pal[] = {C(74, 66, 60), C(100, 90, 82), C(124, 112, 100), C(146, 132, 118), C(164, 150, 134)};
+    PaintBark(im, pal, 361);
+}
+void PaintOakLogSideH(Img& im)
+{
+    Img t;
+    PaintOakLogSide(t);
+    for (int y = 0; y < S; ++y)
+        for (int x = 0; x < S; ++x) im.Put(x, y, t.Get(y, x));
+}
+
+// Hanging strands: some reach the bottom edge (so stacked vines connect), others end in a tip.
+void PaintVines(Img& im)
+{
+    for (int b = 0; b < 8; ++b)
+    {
+        float x0 = 2.0f + b * 3.8f + (Rand01(b, 0, 371) - 0.5f) * 1.6f;
+        bool full = Rand01(b, 1, 371) > 0.45f;
+        int len = full ? S : 9 + static_cast<int>(Rand01(b, 2, 371) * 18.0f);
+        float ph = Rand01(b, 3, 371) * 6.28f;
+        for (int y = 0; y < len; ++y)
+        {
+            float env = Clamp01(static_cast<float>(std::min(y, S - 1 - y)) / 4.0f); // wobble fades at the block edges
+            int x = static_cast<int>(std::lround(x0 + std::sin(y * 0.42f + ph) * 1.1f * env));
+            Col c = Mix(C(40, 86, 30), C(88, 148, 50), Rand01(b, y, 372) * 0.55f + ((y % 7) < 3 ? 0.3f : 0.0f));
+            if (y == len - 1 && !full) c = C(130, 188, 74); // fresh tip
+            im.Put(x, y, c);
+            im.Put(x + 1, y, Scale(c, 0.72f));
+            if (y % 6 == 3 && y > 2 && y < len - 2) // a small leaf pair
+            {
+                int side = ((y / 6 + b) & 1) ? 1 : -1;
+                Col lc = Mix(C(60, 120, 40), C(112, 170, 62), Rand01(b, y, 373));
+                im.Put(x + (side > 0 ? 2 : -1), y, lc);
+                im.Put(x + (side > 0 ? 3 : -2), y + 1, Scale(lc, 0.85f));
+                im.Put(x + (side > 0 ? 2 : -1), y + 1, Scale(lc, 0.75f));
+            }
+        }
+    }
+}
+
+void PaintLilyPad(Img& im)
+{
+    static const Col pal[] = {C(22, 78, 28), C(32, 102, 38), C(46, 126, 48), C(66, 150, 60), C(90, 172, 76)};
+    for (int y = 0; y < S; ++y)
+        for (int x = 0; x < S; ++x)
+        {
+            float dx = x + 0.5f - 16.0f, dy = y + 0.5f - 16.0f;
+            float r = std::sqrt(dx * dx + dy * dy);
+            float ang = std::atan2(dy, dx);
+            float wob = (Fbm(x, y, 381, 4) - 0.5f) * 2.0f;
+            float da = std::fabs(std::remainder(ang - 0.7f, 6.2831853f));
+            bool notch = r > 1.0f && da < 0.17f + 0.02f * wob;
+            if (r > 13.6f + wob * 0.8f || notch)
+            {
+                im.Put(x, y, C(0, 0, 0), 0);
+                continue;
+            }
+            float t = Fbm(x, y, 382, 4) * 0.55f + Rand01(x, y, 383) * 0.15f + (1.0f - r / 14.0f) * 0.35f;
+            Col c = StepRamp(pal, Contrast(t, 1.4f), 5);
+            float vein = std::fabs(std::remainder(ang * 6.0f / 3.14159f, 1.0f));
+            if (vein < 0.07f && r > 2.0f) c = Scale(c, 1.12f);
+            if (r > 12.2f) c = Scale(c, 0.78f);
+            im.Put(x, y, c);
+        }
+}
+
+// Reed stalks. top: shorter stalks crowned with cattails. Stalks are straight and keep their x so stacked blocks join.
+void PaintReeds(Img& im, bool top)
+{
+    static const int xs[] = {5, 12, 19, 26};
+    static const int tops[] = {4, 10, 2, 13};
+    static const Col pal[] = {C(78, 124, 44), C(104, 150, 56), C(134, 176, 70), C(162, 196, 92)};
+    for (int b = 0; b < 4; ++b)
+    {
+        int x0 = xs[b] + static_cast<int>(Rand01(b, 0, 391) * 2.0f);
+        int y0 = top ? tops[b] : 0;
+        for (int y = y0; y < S; ++y)
+        {
+            Col c = StepRamp(pal, Rand01(b, y / 3, 392) * 0.7f + 0.25f, 4);
+            if (y % 11 == 5) c = Scale(c, 0.7f); // node
+            im.Put(x0, y, c);
+            im.Put(x0 + 1, y, Scale(c, 0.74f));
+        }
+        // A long leaf blade leaning away from the stalk.
+        int dir = (b & 1) ? 1 : -1;
+        int by = top ? 20 + b : 8 + b * 5;
+        for (int k = 0; k < 11; ++k)
+        {
+            int bx = x0 + dir * (1 + k / 2), byy = by - k;
+            Col c = Mix(C(70, 116, 40), C(150, 190, 80), k / 11.0f);
+            im.Put(bx, byy, c);
+            if (k < 7) im.Put(bx - dir, byy, Scale(c, 0.8f));
+        }
+        if (top && (b == 0 || b == 2)) // cattail
+        {
+            for (int k = 0; k < 9; ++k)
+                for (int w = 0; w < 3; ++w)
+                {
+                    int px = x0 - 1 + w + 0, py = y0 + 1 + k;
+                    bool rim = w != 1 || k == 0 || k == 8;
+                    im.Put(px, py, rim ? C(72, 42, 22) : Mix(C(104, 64, 32), C(138, 88, 44), Rand01(px, py, 393)));
+                }
+            im.Put(x0, y0, C(150, 132, 70));
+        }
+    }
+}
+void PaintReedsBody(Img& im) { PaintReeds(im, false); }
+void PaintReedsTop(Img& im) { PaintReeds(im, true); }
+
+void PaintFern(Img& im)
+{
+    const float bx = 16.0f, by = 31.0f;
+    for (int f = 0; f < 7; ++f)
+    {
+        float a = (f - 3) * 0.40f + (Rand01(f, 0, 421) - 0.5f) * 0.2f; // angle from vertical
+        float len = 13.0f + Rand01(f, 1, 421) * 9.0f + (f == 3 ? 3.0f : 0.0f);
+        float curl = f == 3 ? 0.25f : (a >= 0 ? 0.85f : -0.85f);
+        float x = bx, y = by;
+        int leafIdx = 0;
+        for (float t = 0.0f; t < len; t += 0.5f)
+        {
+            float u = t / len;
+            float ang = a + curl * u;
+            x += std::sin(ang) * 0.5f;
+            y -= std::cos(ang) * 0.5f;
+            im.Put(static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y)), Mix(C(30, 90, 34), C(70, 134, 46), u));
+            if (t >= 3.0f && static_cast<int>(t * 2.0f) % 3 == 0)
+            {
+                float ll = (1.0f - u) * 4.5f + 1.3f;
+                for (int s = -1; s <= 1; s += 2)
+                {
+                    float la = ang + s * 1.15f;
+                    for (float k = 1.0f; k <= ll; k += 0.5f)
+                    {
+                        Col c = Mix(Mix(C(34, 104, 38), C(88, 156, 54), u), C(120, 180, 70), k / ll * 0.5f);
+                        im.Put(static_cast<int>(std::floor(x + std::sin(la) * k)), static_cast<int>(std::floor(y - std::cos(la) * k)),
+                               (leafIdx & 1) ? Scale(c, 0.85f) : c);
+                    }
+                }
+                ++leafIdx;
+            }
+        }
+    }
+}
+
+void PaintBush(Img& im)
+{
+    static const Col pal[] = {C(24, 70, 30), C(36, 94, 38), C(50, 118, 44), C(70, 142, 52), C(94, 164, 64)};
+    for (int y = 4; y < 31; ++y)
+        for (int x = 1; x < 31; ++x)
+        {
+            float dx = (x + 0.5f - 16.0f) / 14.5f, dy = (y + 0.5f - 18.5f) / 13.5f;
+            float r2 = dx * dx + dy * dy;
+            float wob = (Rand01(x, y, 431) - 0.5f) * 0.28f + (Fbm(x, y, 432, 4) - 0.5f) * 0.4f;
+            if (r2 + wob > 1.0f) continue;
+            if (r2 > 0.5f && Rand01(x, y, 433) < 0.14f) continue; // gaps between leaf clusters
+            float t = Fbm(x, y, 434, 8) * 0.55f + Rand01(x, y, 435) * 0.2f + 0.35f - (dx + dy) * 0.18f;
+            Col c = StepRamp(pal, Contrast(t, 1.5f), 6);
+            if (r2 + wob > 0.82f) c = Scale(c, 0.78f);
+            im.Put(x, y, c);
+        }
+    // Twigs and a few berries.
+    for (int y = 27; y < S; ++y)
+    {
+        im.Put(15, y, C(70, 50, 30));
+        im.Put(16, y, C(52, 36, 22));
+    }
+    for (int k = 0; k < 6; ++k)
+    {
+        int bx = 7 + static_cast<int>(Rand01(k, 0, 436) * 17.0f), by = 9 + static_cast<int>(Rand01(k, 1, 436) * 14.0f);
+        im.Put(bx, by, C(214, 40, 56));
+        im.Put(bx + 1, by, C(170, 24, 44));
+        im.Put(bx, by + 1, C(150, 20, 40));
+    }
+}
+
+// Mushroom cluster: a big and a small one. Cap = dome with a darker underside; spots optional.
+void PaintMushrooms(Img& im, Col capDark, Col capLight, Col stemLight, Col stemDark, bool spots, uint32_t seed)
+{
+    struct M
+    {
+        int cx, capR, capH, stemH;
+    };
+    const M ms[] = {{11, 8, 8, 10}, {23, 5, 5, 6}};
+    for (const M& m : ms)
+    {
+        const int base = S - 1;
+        const int capBottom = base - m.stemH;
+        const int capTop = capBottom - m.capH + 1;
+        // Stem.
+        for (int y = capBottom + 1; y <= base; ++y)
+            for (int dx = -1; dx <= 0 + (m.capR > 6 ? 1 : 0); ++dx)
+                im.Put(m.cx + dx, y, Mix(stemLight, stemDark, (dx + 1) / 3.0f + Rand01(m.cx + dx, y, seed) * 0.15f));
+        for (int y = capTop; y <= capBottom; ++y)
+        {
+            float t = static_cast<float>(y - capTop) / std::max(m.capH - 1, 1);
+            float w = m.capR * std::sqrt(std::max(0.0f, 1.0f - (1.0f - t) * (1.0f - t) * 0.92f));
+            for (int dx = -m.capR; dx <= m.capR; ++dx)
+            {
+                if (std::fabs(dx + 0.5f) > w + 0.4f) continue;
+                float side = (dx + 0.5f) / m.capR;
+                Col c = Mix(capLight, capDark, Clamp01(t * 0.55f + (side + 1.0f) * 0.22f + Rand01(m.cx + dx, y, seed + 1) * 0.12f));
+                if (y == capBottom) c = Scale(c, 0.62f); // underside
+                else if (std::fabs(dx + 0.5f) > w - 0.6f) c = Scale(c, 0.82f);
+                if (spots && y < capBottom && Rand01((m.cx + dx) / 2, y / 2, seed + 2) > 0.78f) c = C(244, 238, 222);
+                im.Put(m.cx + dx, y, c);
+            }
+        }
+    }
+}
+void PaintMushroomRed(Img& im) { PaintMushrooms(im, C(150, 22, 26), C(236, 62, 54), C(236, 228, 206), C(186, 176, 156), true, 441); }
+void PaintMushroomBrown(Img& im) { PaintMushrooms(im, C(96, 62, 38), C(160, 112, 70), C(226, 214, 190), C(176, 162, 138), false, 451); }
+void PaintGlowMushroom(Img& im)
+{
+    PaintMushrooms(im, C(26, 110, 190), C(120, 236, 255), C(190, 244, 255), C(96, 176, 224), false, 461);
+    // Bright speckles.
+    for (int y = 0; y < S; ++y)
+        for (int x = 0; x < S; ++x)
+            if (im.Alpha(x, y) > 0 && Rand01(x, y, 462) > 0.9f) im.Put(x, y, C(236, 255, 255));
+}
+
+void PaintCornflower(Img& im) { PaintFlower(im, C(30, 58, 186), C(116, 156, 252), C(36, 34, 100), 471, 8.0f, 4.7f, 0.9f, 1.8f); }
+void PaintDaisy(Img& im) { PaintFlower(im, C(196, 198, 206), C(255, 255, 255), C(248, 196, 28), 481, 11.0f, 6.0f, 1.5f, 2.4f); }
+
+void PaintAllium(Img& im)
+{
+    for (int b = 0; b < 4; ++b) // basal blades
+        PaintBlade(im, 8.0f + b * 5.0f, 8 + static_cast<int>(Rand01(b, 0, 491) * 7.0f), (Rand01(b, 1, 491) - 0.5f) * 0.5f, 0.0f,
+                   C(36, 90, 34), C(98, 156, 56), 1);
+    for (int y = 12; y < S; ++y)
+    {
+        im.Put(15, y, C(66, 124, 46));
+        im.Put(16, y, C(44, 98, 36));
+    }
+    // Ball of florets.
+    for (int y = 0; y < 20; ++y)
+        for (int x = 7; x < 25; ++x)
+        {
+            float dx = x + 0.5f - 16.0f, dy = y + 0.5f - 9.0f;
+            float r = std::sqrt(dx * dx + dy * dy);
+            float wob = (Rand01(x, y, 492) - 0.5f) * 1.8f;
+            if (r > 8.2f + wob) continue;
+            float lit = Clamp01(0.5f - (dx + dy) * 0.05f + (Rand01(x, y, 493) - 0.5f) * 0.55f);
+            Col c = Mix(C(98, 50, 156), C(214, 160, 244), lit);
+            if (Rand01(x, y, 494) > 0.9f) c = C(240, 226, 255);
+            if (r > 7.0f + wob * 0.5f) c = Scale(c, 0.75f);
+            im.Put(x, y, c);
+        }
+}
+
+void PaintTulip(Img& im)
+{
+    for (int b = 0; b < 3; ++b)
+        PaintBlade(im, 9.0f + b * 6.0f, 6 + static_cast<int>(Rand01(b, 0, 501) * 5.0f), (Rand01(b, 1, 501) - 0.5f) * 0.4f, 0.0f,
+                   C(36, 90, 34), C(98, 156, 56), 1);
+    for (int y = 14; y < S; ++y)
+    {
+        im.Put(15, y, C(66, 124, 46));
+        im.Put(16, y, C(44, 98, 36));
+    }
+    for (int i = 0; i < 8; ++i) // two long leaves
+    {
+        im.Put(14 - i, 27 - i, Mix(C(60, 130, 40), C(110, 172, 62), i / 7.0f));
+        im.Put(13 - i, 27 - i, C(40, 100, 32));
+        im.Put(17 + i, 24 - i, Mix(C(60, 130, 40), C(110, 172, 62), i / 7.0f));
+        im.Put(18 + i, 24 - i, C(40, 100, 32));
+    }
+    // Cup with a notched rim.
+    for (int y = 3; y <= 14; ++y)
+    {
+        float t = (y - 3) / 11.0f;
+        float half = 2.0f + 3.2f * std::sin(std::min(t * 1.4f, 1.0f) * 1.57f) - t * t * 2.4f;
+        for (int x = 8; x < 24; ++x)
+        {
+            float dx = x + 0.5f - 16.0f;
+            if (std::fabs(dx) > half) continue;
+            if (y <= 6 && std::fabs(dx) < 1.6f - (y - 3) * 0.4f) continue; // notch between petals
+            Col c = Mix(C(255, 168, 204), C(204, 56, 124), Clamp01((dx + half) / (2.0f * half) * 0.8f + t * 0.3f));
+            if (std::fabs(dx) > half - 0.9f) c = Scale(c, 0.78f);
+            im.Put(x, y, c);
+        }
+    }
+}
+
+void PaintPinkPetals(Img& im)
+{
+    for (int n = 0; n < 22; ++n)
+    {
+        float cx = 3.0f + Rand01(n, 0, 511) * 26.0f, cy = 3.0f + Rand01(n, 1, 511) * 26.0f;
+        float a = Rand01(n, 2, 511) * 3.14159f;
+        float ca = std::cos(a), sa = std::sin(a);
+        for (int y = static_cast<int>(cy) - 3; y <= static_cast<int>(cy) + 3; ++y)
+            for (int x = static_cast<int>(cx) - 3; x <= static_cast<int>(cx) + 3; ++x)
+            {
+                float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
+                float u = dx * ca + dy * sa, v = -dx * sa + dy * ca;
+                float e = (u * u) / (3.2f * 3.2f) + (v * v) / (1.9f * 1.9f);
+                if (e > 1.0f) continue;
+                Col c = Mix(C(255, 200, 224), C(226, 108, 160), Clamp01(e * 0.8f + Rand01(n, 3, 511) * 0.25f));
+                if (e > 0.7f) c = Scale(c, 0.86f);
+                im.Put(x, y, c);
+            }
+    }
+}
+
+void PaintMud(Img& im)
+{
+    static const Col pal[] = {C(50, 38, 31), C(64, 48, 39), C(80, 61, 49), C(96, 75, 61)};
+    Fill(im, [](int x, int y) {
+        float n = Contrast(Fbm(x, y, 521, 4), 1.9f);
+        Col c = StepRamp(pal, n * 0.7f + Rand01(x, y, 522) * 0.3f, 5);
+        if (Fbm(x, y, 523, 8) > 0.64f) c = Mix(c, C(112, 104, 112), 0.35f); // wet sheen
+        if (Rand01(x, y, 524) > 0.975f) c = Scale(c, 0.72f);
+        return c;
+    });
+}
+
+// Grass block variants: same blade pattern, different palette.
+void PaintGrassTopPal(Img& im, const Col (&pal)[5], uint32_t seed, Col fleck, float fleckChance)
+{
+    Fill(im, [&](int x, int y) {
+        Col c = GrassColorP(pal, x, y, seed);
+        if (Rand01(x, y, seed + 50) > 1.0f - fleckChance) c = Mix(c, fleck, 0.8f);
+        return c;
+    });
+}
+const Col kAutumnGrass[5] = {C(104, 96, 32), C(130, 112, 36), C(156, 128, 40), C(180, 146, 46), C(202, 166, 58)};
+const Col kDryGrass[5] = {C(118, 112, 48), C(142, 134, 56), C(166, 154, 64), C(190, 176, 76), C(210, 196, 96)};
+const Col kSwampGrass[5] = {C(36, 64, 32), C(48, 82, 36), C(62, 98, 40), C(76, 114, 46), C(92, 130, 54)};
+void PaintAutumnGrassTop(Img& im) { PaintGrassTopPal(im, kAutumnGrass, 5, C(214, 98, 28), 0.07f); }
+void PaintAutumnGrassSide(Img& im) { PaintGrassSide(im, kAutumnGrass); }
+void PaintDryGrassTop(Img& im) { PaintGrassTopPal(im, kDryGrass, 5, C(226, 206, 120), 0.04f); }
+void PaintDryGrassSide(Img& im) { PaintGrassSide(im, kDryGrass); }
+void PaintSwampGrassTop(Img& im) { PaintGrassTopPal(im, kSwampGrass, 5, C(52, 56, 30), 0.05f); }
+void PaintSwampGrassSide(Img& im) { PaintGrassSide(im, kSwampGrass); }
+void PaintDryTallGrass(Img& im) { PaintTallGrassP(im, C(112, 98, 42), C(132, 116, 48), C(206, 186, 92), C(236, 216, 128)); }
+
 using Painter = void (*)(Img&);
 Painter GetPainter(TextureId id)
 {
     switch (id)
     {
+    case TextureId::CherryLeaves: return PaintCherryLeaves;
+    case TextureId::CherryLogSide: return PaintCherryLogSide;
+    case TextureId::CherryLogTop: return PaintCherryLogTop;
+    case TextureId::MapleLeavesOrange: return PaintMapleLeavesOrange;
+    case TextureId::MapleLeavesRed: return PaintMapleLeavesRed;
+    case TextureId::MapleLeavesYellow: return PaintMapleLeavesYellow;
+    case TextureId::WillowLeaves: return PaintWillowLeaves;
+    case TextureId::AcaciaLogSide: return PaintAcaciaLogSide;
+    case TextureId::AcaciaLeaves: return PaintAcaciaLeaves;
+    case TextureId::Vines: return PaintVines;
+    case TextureId::LilyPad: return PaintLilyPad;
+    case TextureId::Reeds: return PaintReedsBody;
+    case TextureId::ReedsTop: return PaintReedsTop;
+    case TextureId::Fern: return PaintFern;
+    case TextureId::Bush: return PaintBush;
+    case TextureId::MushroomRed: return PaintMushroomRed;
+    case TextureId::MushroomBrown: return PaintMushroomBrown;
+    case TextureId::GlowMushroom: return PaintGlowMushroom;
+    case TextureId::Cornflower: return PaintCornflower;
+    case TextureId::Daisy: return PaintDaisy;
+    case TextureId::Allium: return PaintAllium;
+    case TextureId::Tulip: return PaintTulip;
+    case TextureId::PinkPetals: return PaintPinkPetals;
+    case TextureId::Mud: return PaintMud;
+    case TextureId::OakLogSideH: return PaintOakLogSideH;
+    case TextureId::AutumnGrassTop: return PaintAutumnGrassTop;
+    case TextureId::AutumnGrassSide: return PaintAutumnGrassSide;
+    case TextureId::DryGrassTop: return PaintDryGrassTop;
+    case TextureId::DryGrassSide: return PaintDryGrassSide;
+    case TextureId::SwampGrassTop: return PaintSwampGrassTop;
+    case TextureId::SwampGrassSide: return PaintSwampGrassSide;
+    case TextureId::DryTallGrass: return PaintDryTallGrass;
     case TextureId::Stone: return PaintStone;
     case TextureId::Dirt: return PaintDirt;
     case TextureId::GrassTop: return PaintGrassTop;

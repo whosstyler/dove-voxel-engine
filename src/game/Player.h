@@ -20,6 +20,24 @@ struct InputState
     bool captured = false;
 };
 
+// Things the player did that make a sound (consumed by the audio system through a cursor).
+enum class PlayerEventType : uint8_t
+{
+    Footstep, // block = surface walked on (Water while wading/swimming)
+    Land,     // touched the ground after a fall; strength 0..1
+    Break,    // block = what was broken
+    Place,    // block = what was placed
+    Splash    // entered water; strength 0..1
+};
+
+struct PlayerEvent
+{
+    PlayerEventType type = PlayerEventType::Footstep;
+    BlockId block = BlockId::Air;
+    Vec3 pos;            // world position of the sound
+    float strength = 1.0f;
+};
+
 // First-person player: walking/sprinting/jumping with AABB collision, swimming, fly mode (F),
 // block breaking (LMB) / placing (RMB) / pick (MMB) via voxel raycast, hotbar (1-9, wheel).
 class Player
@@ -43,6 +61,9 @@ public:
     int TargetX() const { return m_target[0]; }
     int TargetY() const { return m_target[1]; }
     int TargetZ() const { return m_target[2]; }
+    // Copies the events pushed since `cursor` (an opaque counter, start at 0) into out; advances cursor.
+    // Events older than the internal ring (EVENT_RING) are dropped.
+    int CopyEventsSince(uint32_t& cursor, PlayerEvent* out, int maxCount) const;
     BlockId HeldBlock() const;
     BlockId HotbarBlock(int slot) const; // slot 0..8
     int HotbarSlot() const { return m_slot; }
@@ -59,6 +80,13 @@ private:
     bool m_sprinting = false;
     float m_bobPhase = 0.0f;
     float m_bobAmount = 0.0f;
+    float m_landDip = 0.0f;     // eye drop after landing, eases back to 0
+    float m_stepAccum = 0.0f;   // distance walked since the last footstep
+    bool m_prevOnGround = false;
+    static constexpr int EVENT_RING = 32;
+    PlayerEvent m_events[EVENT_RING];
+    uint32_t m_eventCount = 0;
+    void PushEvent(PlayerEventType type, BlockId block, const Vec3& pos, float strength);
     float m_breakCooldown = 0.0f;
     float m_placeCooldown = 0.0f;
     float m_lastJumpPress = -10.0f; // for double-tap space to toggle flying

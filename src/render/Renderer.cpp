@@ -146,7 +146,16 @@ constexpr uint8_t FALLBACK_COLORS[][3] = {
     {160, 190, 240}, {216, 203, 155}, {220, 210, 165}, {160, 166, 179}, {110, 110, 110}, {162, 130, 78},
     {200, 230, 240}, {80, 140, 50},   {200, 40, 40},   {230, 210, 50},  {70, 120, 50},   {90, 140, 60},
     {215, 215, 205}, {90, 140, 60},   {60, 45, 30},    {45, 85, 50},    {90, 90, 90},    {150, 130, 120},
-    {60, 60, 60},    {250, 210, 120}, {100, 120, 90}};
+    {60, 60, 60},    {250, 210, 120}, {100, 120, 90},
+    // round 2 (Nature): cherry leaves/log side/log top, maple orange/red/yellow, willow, acacia log/leaves, vines,
+    // lily pad, reeds, reeds top, fern, bush, mushrooms red/brown/glow, cornflower, daisy, allium, tulip, petals,
+    // mud, log side (horizontal), autumn/dry/swamp grass top+side, dry tall grass
+    {236, 150, 190}, {110, 80, 74},   {228, 168, 158}, {222, 116, 26},  {176, 44, 30},   {228, 186, 44},
+    {100, 146, 54},  {124, 112, 100}, {118, 166, 42},  {60, 120, 40},   {46, 126, 48},   {104, 150, 56},
+    {104, 150, 56},  {50, 118, 44},   {50, 118, 44},   {200, 40, 40},   {130, 90, 56},   {70, 200, 230},
+    {70, 100, 230},  {240, 240, 240}, {170, 110, 210}, {240, 110, 160}, {240, 160, 200}, {70, 54, 44},
+    {96, 72, 42},    {156, 128, 40},  {156, 128, 40},  {166, 154, 64},  {166, 154, 64},  {62, 98, 40},
+    {62, 98, 40},    {206, 186, 92}};
 static_assert(sizeof(FALLBACK_COLORS) / sizeof(FALLBACK_COLORS[0]) == static_cast<size_t>(TextureId::Count),
               "one fallback colour per texture layer");
 

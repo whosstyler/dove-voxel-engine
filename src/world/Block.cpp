@@ -33,6 +33,23 @@ BlockInfo Plant(const char* name, T tex)
     return b;
 }
 
+// Cross plant that spans its whole block (vines hang down, reeds stack): no random height.
+BlockInfo TallPlant(const char* name, T tex)
+{
+    BlockInfo b = Plant(name, tex);
+    b.fullHeight = true;
+    return b;
+}
+
+// One horizontal quad on the block floor.
+BlockInfo FlatPlant(const char* name, T tex, bool waving = false)
+{
+    BlockInfo b = Cube(name, RenderType::Flat, tex, false);
+    b.waving = waving;
+    b.foliageFaces = 0x3F;
+    return b;
+}
+
 BlockInfo Leaves(const char* name, T tex)
 {
     BlockInfo b = Cube(name, RenderType::Cutout, tex);
@@ -85,6 +102,52 @@ std::array<BlockInfo, static_cast<size_t>(BlockId::Count)> BuildTable()
     set(BlockId::Glowstone, glow);
 
     set(BlockId::MossyStone, Cube("Mossy Stone", RenderType::Opaque, T::MossyStone));
+
+    // ---- round 2: new trees, plants and ground ----
+    set(BlockId::CherryLog, Column("Cherry Log", T::CherryLogSide, T::CherryLogTop, T::CherryLogTop));
+    set(BlockId::CherryLeaves, Leaves("Cherry Leaves", T::CherryLeaves));
+    set(BlockId::MapleLeavesOrange, Leaves("Orange Maple Leaves", T::MapleLeavesOrange));
+    set(BlockId::MapleLeavesRed, Leaves("Red Maple Leaves", T::MapleLeavesRed));
+    set(BlockId::MapleLeavesYellow, Leaves("Yellow Maple Leaves", T::MapleLeavesYellow));
+    set(BlockId::WillowLeaves, Leaves("Willow Leaves", T::WillowLeaves));
+    set(BlockId::AcaciaLog, Column("Acacia Log", T::AcaciaLogSide, T::OakLogTop, T::OakLogTop));
+    set(BlockId::AcaciaLeaves, Leaves("Acacia Leaves", T::AcaciaLeaves));
+    set(BlockId::Vines, TallPlant("Vines", T::Vines));
+    set(BlockId::LilyPad, FlatPlant("Lily Pad", T::LilyPad));
+    set(BlockId::Reeds, TallPlant("Reeds", T::Reeds));
+    set(BlockId::ReedsTop, TallPlant("Reeds", T::ReedsTop));
+    set(BlockId::Fern, Plant("Fern", T::Fern));
+    set(BlockId::Bush, Plant("Bush", T::Bush));
+    set(BlockId::MushroomRed, Plant("Red Mushroom", T::MushroomRed));
+    set(BlockId::MushroomBrown, Plant("Brown Mushroom", T::MushroomBrown));
+    BlockInfo glowShroom = Plant("Glow Mushroom", T::GlowMushroom);
+    glowShroom.emission = 10;
+    set(BlockId::GlowMushroom, glowShroom);
+    set(BlockId::Cornflower, Plant("Cornflower", T::Cornflower));
+    set(BlockId::Daisy, Plant("Daisy", T::Daisy));
+    set(BlockId::Allium, Plant("Allium", T::Allium));
+    set(BlockId::Tulip, Plant("Pink Tulip", T::Tulip));
+    set(BlockId::PinkPetals, FlatPlant("Pink Petals", T::PinkPetals));
+    set(BlockId::Mud, Cube("Mud", RenderType::Opaque, T::Mud));
+
+    BlockInfo logX = Cube("Fallen Log", RenderType::Opaque, T::OakLogSideH);
+    logX.tex[FACE_POS_X] = logX.tex[FACE_NEG_X] = T::OakLogTop;
+    set(BlockId::FallenLogX, logX);
+    BlockInfo logZ = Cube("Fallen Log", RenderType::Opaque, T::OakLogSideH);
+    logZ.tex[FACE_POS_Z] = logZ.tex[FACE_NEG_Z] = T::OakLogTop;
+    logZ.tex[FACE_POS_Y] = logZ.tex[FACE_NEG_Y] = T::OakLogSide;
+    set(BlockId::FallenLogZ, logZ);
+
+    auto grassVariant = [&](BlockId id, const char* name, T side, T top)
+    {
+        BlockInfo g = Column(name, side, top, T::Dirt);
+        g.foliageFaces = 1u << FACE_POS_Y;
+        set(id, g);
+    };
+    grassVariant(BlockId::AutumnGrass, "Autumn Grass", T::AutumnGrassSide, T::AutumnGrassTop);
+    grassVariant(BlockId::DryGrass, "Dry Grass", T::DryGrassSide, T::DryGrassTop);
+    grassVariant(BlockId::SwampGrass, "Swamp Grass", T::SwampGrassSide, T::SwampGrassTop);
+    set(BlockId::DryTallGrass, Plant("Dry Grass Tuft", T::DryTallGrass));
     return t;
 }
 } // namespace

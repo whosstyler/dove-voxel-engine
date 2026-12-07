@@ -49,6 +49,39 @@ enum class TextureId : uint8_t
     Bedrock,
     Glowstone,
     MossyStone,
+    // ---- round 2 ----
+    CherryLeaves,
+    CherryLogSide,
+    CherryLogTop,
+    MapleLeavesOrange,
+    MapleLeavesRed,
+    MapleLeavesYellow,
+    WillowLeaves,
+    AcaciaLogSide,
+    AcaciaLeaves,
+    Vines,
+    LilyPad,
+    Reeds,
+    ReedsTop,
+    Fern,
+    Bush,
+    MushroomRed,
+    MushroomBrown,
+    GlowMushroom,
+    Cornflower,
+    Daisy,
+    Allium,
+    Tulip,
+    PinkPetals,
+    Mud,
+    OakLogSideH, // bark turned 90 degrees (fallen logs)
+    AutumnGrassTop,
+    AutumnGrassSide,
+    DryGrassTop,
+    DryGrassSide,
+    SwampGrassTop,
+    SwampGrassSide,
+    DryTallGrass,
     Count
 };
 
@@ -84,6 +117,36 @@ enum class BlockId : uint8_t
     Bedrock,
     Glowstone,
     MossyStone,
+    // ---- round 2 ----
+    CherryLog,
+    CherryLeaves,
+    MapleLeavesOrange,
+    MapleLeavesRed,
+    MapleLeavesYellow,
+    WillowLeaves,
+    AcaciaLog,
+    AcaciaLeaves,
+    Vines,
+    LilyPad,
+    Reeds,
+    ReedsTop,
+    Fern,
+    Bush,
+    MushroomRed,
+    MushroomBrown,
+    GlowMushroom,
+    Cornflower,
+    Daisy,
+    Allium,
+    Tulip,
+    PinkPetals,
+    Mud,
+    FallenLogX, // oak log lying along X
+    FallenLogZ, // oak log lying along Z
+    AutumnGrass,
+    DryGrass,
+    SwampGrass,
+    DryTallGrass,
     Count
 };
 
@@ -94,6 +157,7 @@ enum class RenderType : uint8_t
     Cutout, // full cube with alpha-tested holes (leaves, glass): cutout pass, faces between two
             // identical cutout blocks are culled for glass but kept for leaves
     Cross,  // two diagonal quads (plants), cutout pass, no collision
+    Flat,   // one horizontal quad lying on the block floor (lily pads, petals), cutout pass, no collision
     Water   // liquid: water pass (translucent), height from meta
 };
 
@@ -105,6 +169,7 @@ struct BlockInfo
     bool opaque = false;  // fully hides neighbouring faces and blocks light
     bool waving = false;  // sways in the wind (leaves, plants)
     uint8_t emission = 0; // block light 0..15
+    bool fullHeight = false; // Cross only: spans the whole block height without jitter (vines, reeds stack seamlessly)
     uint8_t foliageFaces = 0; // bitmask (1 << Face) of faces that get natural foliage colour variation (VBIT_FOLIAGE)
     TextureId tex[FACE_COUNT] = {}; // per face in Face order
 };

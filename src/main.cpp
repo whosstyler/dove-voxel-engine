@@ -438,8 +438,9 @@ int main(int argc, char** argv)
         player.Update(world, particles, input, dt);
         Vec3 eye = player.EyePosition();
         PumpWorld(world, renderer, eye, dt);
-        particles.Update(world, eye, dt);
         weather.Update(dt);
+        particles.SetEnvironment(timeOfDay, weather.Rain());
+        particles.Update(world, eye, dt);
         const bool underwater = player.IsEyeUnderwater(world);
 
         AudioFrame af;
