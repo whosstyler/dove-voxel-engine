@@ -4,7 +4,13 @@
 > A native **C++20 / Direct3D 11** voxel engine and game with no third-party engine, no libraries and no asset files.
 > Every texture, sound and song is generated procedurally.
 
-**Every line of this project was written by AI agents in [dove IDE](#built-with-dove).**
+<p>
+  <a href="https://doveide.com/"><b>🕊️ doveide.com</b></a> ·
+  <a href="https://github.com/doveide/dove"><b>dove on GitHub</b></a> ·
+  <a href="https://discord.com/invite/doveai"><b>Join the Discord</b></a>
+</p>
+
+**Every line of this project was written by AI agents in [dove IDE](https://doveide.com/).**
 No human wrote any code, shader or asset. The whole thing came from a few plain-English prompts, starting with:
 
 > *"Write to me a direct X11 voxel game engine with real world generation and tons of shaders. Basically minecraft but voxel with beautiful waterfalls etc."*
@@ -16,6 +22,9 @@ No human wrote any code, shader or asset. The whole thing came from a few plain-
 ---
 
 ## Built with dove
+
+[**dove**](https://doveide.com/) is an IDE built around a flock of AI agents. A lead agent plans the work and hands parts of it to specialist agents running in parallel, then reviews, builds, tests and commits what they produce.
+Source: [github.com/doveide/dove](https://github.com/doveide/dove). Community: [discord.com/invite/doveai](https://discord.com/invite/doveai).
 
 | | |
 |---|---|
@@ -138,4 +147,6 @@ Performance: about **140 fps** on average at the village with vsync off (RelWith
 
 ---
 
-*Made with [dove IDE](#built-with-dove): an IDE where a lead agent plans, delegates to a flock of agents, reviews their work and ships it.*
+*Made with [dove IDE](https://doveide.com/): an IDE where a lead agent plans, delegates to a flock of agents, reviews their work and ships it.*
+
+**[Get dove](https://doveide.com/)** · **[Star dove on GitHub](https://github.com/doveide/dove)** · **[Join the Discord](https://discord.com/invite/doveai)**
