@@ -2222,3 +2222,54 @@ ColumnSample WorldGen::SampleColumn(int x, int z) const
 }
 
 uint32_t WorldGen::Seed() const { return m->seed; }
+
+Region BiomeToRegion(Biome b)
+{
+    switch (b)
+    {
+    case Biome::Ocean: return Region::Ocean;
+    case Biome::Beach: return Region::Beach;
+    case Biome::Plains: return Region::Plains;
+    case Biome::Forest: return Region::Forest;
+    case Biome::BirchForest: return Region::BirchForest;
+    case Biome::Desert: return Region::Desert;
+    case Biome::Taiga: return Region::Taiga;
+    case Biome::SnowyTaiga: return Region::Snow;
+    case Biome::Mountains: return Region::Mountains;
+    case Biome::SnowyPeaks: return Region::SnowyPeaks;
+    case Biome::River: return Region::River;
+    case Biome::Lake: return Region::Lake;
+    case Biome::CherryGrove: return Region::CherryGrove;
+    case Biome::AutumnForest: return Region::AutumnForest;
+    case Biome::FlowerMeadow: return Region::Meadow;
+    case Biome::Swamp: return Region::Swamp;
+    case Biome::Savanna: return Region::Savanna;
+    default: return Region::Plains;
+    }
+}
+
+const char* WorldGen::BiomeName(int x, int z) const { return ::BiomeName(SampleColumn(x, z).biome); }
+
+Region WorldGen::GetRegion(int x, int y, int z) const
+{
+    const ColumnSample s = SampleColumn(x, z);
+    if (y < s.height - 10) return Region::Caves;
+    return BiomeToRegion(s.biome);
+}
+
+void WorldGen::FindStructures(int, int, int, int, std::vector<StructureInfo>&) const {}
+
+Vec3 WorldGen::FindArrival(int x, int z, bool) const
+{
+    // Search outward for a dry column; the caller refines the exact standing height once chunks load.
+    for (int r = 0; r <= 64; r += 4)
+        for (int dz = -r; dz <= r; dz += 4)
+            for (int dx = -r; dx <= r; dx += 4)
+            {
+                const ColumnSample s = SampleColumn(x + dx, z + dz);
+                if (s.waterTop < 0 && s.height > SEA_LEVEL)
+                    return Vec3(x + dx + 0.5f, static_cast<float>(s.height + 1), z + dz + 0.5f);
+            }
+    const ColumnSample s = SampleColumn(x, z);
+    return Vec3(x + 0.5f, static_cast<float>(std::max(s.height, s.waterTop) + 1), z + 0.5f);
+}

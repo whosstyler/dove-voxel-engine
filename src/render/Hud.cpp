@@ -387,7 +387,7 @@ void HudRenderer::Shutdown()
 }
 
 void HudRenderer::Render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* backBuffer, int width, int height,
-                         const HudData& hudIn)
+                         const HudData& hudIn, const UiDrawList* /*ui: drawn by the UI work item*/)
 {
     Impl& s = *m;
     if (!s.shadersOk || !s.vb || width <= 0 || height <= 0) return;

@@ -1,4 +1,4 @@
-// Voxel engine entry point: Win32 window, input, main loop wiring World / Player / Particles / Renderer.
+// Voxel engine entry point: Win32 window, input, and the main loop wiring Game (simulation) to the Renderer.
 #include <windows.h>
 
 #include <cstdio>
@@ -8,13 +8,12 @@
 #include <string>
 #include <vector>
 
-#include "audio/Audio.h"
 #include "core/Log.h"
+#include "game/Game.h"
 #include "game/Particles.h"
 #include "game/Player.h"
 #include "game/Weather.h"
 #include "render/Renderer.h"
-#include "world/Mesh.h"
 #include "world/World.h"
 
 namespace
@@ -35,6 +34,9 @@ struct Options
     int weather = -1; // -1 = automatic start (clear), else WeatherKind set instantly
     bool noHud = false;
     bool mute = false;
+    std::string loadSlot;
+    int dimension = 0;
+    int season = 0;
 };
 
 struct WindowState
@@ -44,6 +46,9 @@ struct WindowState
     bool resized = false;
     bool quit = false;
     bool captured = false;
+    bool uiMode = false; // a game menu is open: clicks go to the UI instead of capturing the mouse
+    float mouseX = 0.0f, mouseY = 0.0f;
+    std::string typed;
     bool keyDown[256] = {};
     bool keyPressed[256] = {};
     bool mouseDown[3] = {};
@@ -134,7 +139,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MBUTTONDOWN:
     {
         int b = MouseButtonIndex(msg);
-        if (!g.captured)
+        g.mouseX = static_cast<float>(static_cast<short>(LOWORD(lp)));
+        g.mouseY = static_cast<float>(static_cast<short>(HIWORD(lp)));
+        if (!g.captured && !g.uiMode)
         {
             if (b == 0) SetMouseCaptured(true); // first click only grabs the mouse
         }
@@ -145,6 +152,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     }
+    case WM_MOUSEMOVE:
+        g.mouseX = static_cast<float>(static_cast<short>(LOWORD(lp)));
+        g.mouseY = static_cast<float>(static_cast<short>(HIWORD(lp)));
+        return 0;
+    case WM_CHAR:
+        if (wp >= 32 && wp < 127) g.typed += static_cast<char>(wp);
+        else if (wp == 8) g.typed += '\b';
+        return 0;
     case WM_LBUTTONUP:
     case WM_RBUTTONUP:
     case WM_MBUTTONUP: g.mouseDown[MouseButtonIndex(msg)] = false; return 0;
@@ -215,7 +230,8 @@ void PrintUsage()
 {
     LogInfo("Usage: VoxelEngine [--seed N] [--rd chunks] [--time 0..1] [--freeze-time] [--size W H] [--novsync]\n"
             "                   [--cam X Y Z yawDeg pitchDeg] [--frames N] [--screenshot out.png]\n"
-            "                   [--weather clear|rain|storm] [--nohud] [--mute]");
+            "                   [--weather clear|rain|storm] [--nohud] [--mute] [--load slot]\n"
+            "                   [--dim 0..5] [--season 0..3]");
 }
 
 bool ParseArgs(int argc, char** argv, Options& o)
@@ -232,6 +248,9 @@ bool ParseArgs(int argc, char** argv, Options& o)
         else if (a == "--novsync") o.vsync = false;
         else if (a == "--nohud") o.noHud = true;
         else if (a == "--mute") o.mute = true;
+        else if (a == "--load" && need(1)) o.loadSlot = argv[++i];
+        else if (a == "--dim" && need(1)) o.dimension = std::atoi(argv[++i]);
+        else if (a == "--season" && need(1)) o.season = std::atoi(argv[++i]);
         else if (a == "--weather" && need(1))
         {
             std::string w = argv[++i];
@@ -273,17 +292,6 @@ bool ParseArgs(int argc, char** argv, Options& o)
     return true;
 }
 
-void PumpWorld(World& world, Renderer& renderer, const Vec3& center, float dt)
-{
-    world.Update(center, dt);
-    std::vector<std::unique_ptr<ChunkMesh>> meshes;
-    world.TakeReadyMeshes(meshes);
-    for (auto& mesh : meshes) renderer.UploadChunkMesh(*mesh);
-    std::vector<ChunkCoord> unloaded;
-    world.TakeUnloadedChunks(unloaded);
-    for (const auto& c : unloaded) renderer.RemoveChunkMesh(c);
-}
-
 double Now()
 {
     static LARGE_INTEGER freq = [] {
@@ -319,46 +327,38 @@ int main(int argc, char** argv)
     renderer.SetVSync(opt.vsync);
 
     LogInfo("Seed %u, render distance %d chunks", opt.seed, opt.renderDistance);
-    World world(opt.seed, opt.renderDistance);
-    ParticleSystem particles;
-    Player player;
+    GameOptions go;
+    go.seed = opt.seed;
+    go.renderDistance = opt.renderDistance;
+    go.timeOfDay = opt.timeOfDay;
+    go.freezeTime = opt.freezeTime;
+    go.weather = opt.weather;
+    go.cameraOverride = opt.cameraOverride;
+    go.camPos = opt.camPos;
+    go.camYaw = opt.camYaw;
+    go.camPitch = opt.camPitch;
+    go.noHud = opt.noHud;
+    go.mute = opt.mute;
+    go.loadSlot = opt.loadSlot;
+    go.dimension = opt.dimension;
+    go.season = opt.season;
+    auto game = std::make_unique<Game>();
+    if (!game->Init(renderer, go)) return 1;
 
     // ---- Generate the spawn area before handing control to the player ----
-    const int spawnX = opt.cameraOverride ? FloorToInt(opt.camPos.x) : 0;
-    const int spawnZ = opt.cameraOverride ? FloorToInt(opt.camPos.z) : 0;
-    const Vec3 spawnCenter(static_cast<float>(spawnX), 100.0f, static_cast<float>(spawnZ));
     LogInfo("Generating spawn area...");
     double loadStart = Now();
-    for (;;)
+    while (!game->SpawnAreaReady())
     {
         PumpMessages();
         if (g.quit) return 0;
-        PumpWorld(world, renderer, spawnCenter, 0.0f);
-        bool ready = true;
-        ChunkCoord sc = ChunkCoordFromBlock(spawnX, spawnZ);
-        for (int dz = -1; dz <= 1 && ready; ++dz)
-            for (int dx = -1; dx <= 1 && ready; ++dx)
-                ready = world.IsChunkLoaded({sc.x + dx, sc.z + dz});
-        if (ready) break;
+        game->PumpLoading();
         Sleep(5);
     }
     LogInfo("Spawn area ready in %.2f s", Now() - loadStart);
+    game->Start();
 
-    if (opt.cameraOverride)
-        player.SetPose(opt.camPos - Vec3(0.0f, 1.62f, 0.0f), opt.camYaw, opt.camPitch, true);
-    else
-        player.Spawn(world, spawnX, spawnZ);
-
-    Weather weather(opt.seed);
-    if (opt.weather >= 0) weather.Set(static_cast<WeatherKind>(opt.weather), true);
-    AudioSystem audio;
-    if (!audio.Init()) LogInfo("Audio unavailable; running silently");
-    audio.SetMuted(opt.mute);
-    bool hudVisible = !opt.noHud;
-    bool hudDebug = false;
     float fpsSmoothed = 60.0f, frameMsSmoothed = 16.7f;
-
-    float timeOfDay = opt.timeOfDay;
     double last = Now();
     double start = last;
     double titleTimer = 0.0;
@@ -366,8 +366,9 @@ int main(int argc, char** argv)
     int framesAfterLoad = 0;
     bool screenshotRequested = false;
     double loadedWaitStart = Now();
+    bool wasUi = false;
 
-    while (!g.quit)
+    while (!g.quit && !game->QuitRequested())
     {
         PumpMessages();
         if (g.quit) break;
@@ -396,13 +397,17 @@ int main(int argc, char** argv)
             input.mouseDY = g.mouseDY;
             input.wheelSteps = g.wheel;
             input.captured = g.captured;
+            input.typed = g.typed;
         }
+        input.mouseX = g.mouseX;
+        input.mouseY = g.mouseY;
         std::memset(g.keyPressed, 0, sizeof(g.keyPressed));
         std::memset(g.mousePressed, 0, sizeof(g.mousePressed));
         g.mouseDX = g.mouseDY = 0.0f;
         g.wheel = 0;
+        g.typed.clear();
 
-        // ---- Global hotkeys ----
+        // ---- Window-level hotkeys (shaders, screenshots) ----
         if (input.keyPressed[VK_F5])
         {
             LogInfo("Reloading shaders...");
@@ -418,37 +423,17 @@ int main(int argc, char** argv)
             renderer.RequestScreenshot(name);
             LogInfo("Screenshot: %ls", name);
         }
-        if (input.keyPressed[VK_PRIOR]) world.SetRenderDistance(world.RenderDistance() + 2);
-        if (input.keyPressed[VK_NEXT]) world.SetRenderDistance(std::max(2, world.RenderDistance() - 2));
-        if (input.keyPressed['P']) opt.freezeTime = !opt.freezeTime;
-        if (input.keyPressed['R'])
-        {
-            weather.Cycle();
-            LogInfo("Weather: %s", weather.Name());
-        }
-        if (input.keyPressed[VK_F1]) hudVisible = !hudVisible;
-        if (input.keyPressed[VK_F3]) hudDebug = !hudDebug;
-        if (input.keyPressed['M']) audio.SetMuted(!audio.IsMuted());
-
-        if (!opt.freezeTime) timeOfDay += dt / 1200.0f; // 20 minute day
-        if (input.keyDown['T']) timeOfDay += dt * 0.05f; // fast-forward
-        timeOfDay -= std::floor(timeOfDay);
 
         // ---- Simulation ----
-        player.Update(world, particles, input, dt);
-        Vec3 eye = player.EyePosition();
-        PumpWorld(world, renderer, eye, dt);
-        weather.Update(dt);
-        particles.SetEnvironment(timeOfDay, weather.Rain());
-        particles.Update(world, eye, dt);
-        const bool underwater = player.IsEyeUnderwater(world);
+        game->Update(input, dt, g.width, g.height);
 
-        AudioFrame af;
-        af.timeOfDay = timeOfDay;
-        af.rain = weather.Rain();
-        af.lightning = weather.Lightning();
-        af.underwater = underwater;
-        audio.Update(world, player, particles, af, dt);
+        // Menus free the cursor; closing the last one grabs it again.
+        const bool ui = game->WantsCursor();
+        g.uiMode = ui;
+        if (ui && g.captured) SetMouseCaptured(false);
+        if (!ui && wasUi && active) SetMouseCaptured(true);
+        if (ui != wasUi) ClearInput();
+        wasUi = ui;
 
         if (dt > 0.0f)
         {
@@ -459,48 +444,12 @@ int main(int argc, char** argv)
 
         // ---- Render ----
         FrameParams fp;
-        fp.eye = eye;
-        fp.yaw = player.Yaw();
-        fp.pitch = player.Pitch();
-        fp.fovY = player.FovY();
-        fp.time = static_cast<float>(now - start);
-        fp.timeOfDay = timeOfDay;
-        fp.underwater = underwater;
-        fp.hasSelection = player.HasTarget();
-        fp.selection[0] = player.TargetX();
-        fp.selection[1] = player.TargetY();
-        fp.selection[2] = player.TargetZ();
-        fp.renderDistanceChunks = world.RenderDistance();
-        fp.rain = weather.Rain();
-        fp.wetness = weather.Wetness();
-        fp.cloudCover = weather.CloudCover();
-        fp.lightning = weather.Lightning();
-
-        HudData& hud = fp.hud;
-        hud.visible = hudVisible;
-        for (int s = 0; s < 9; ++s) hud.hotbar[s] = player.HotbarBlock(s);
-        hud.hotbarSlot = player.HotbarSlot();
-        hud.showDebug = hudDebug;
-        hud.fps = fpsSmoothed;
-        hud.frameMs = frameMsSmoothed;
-        hud.position = player.Position();
-        hud.yaw = player.Yaw();
-        hud.pitch = player.Pitch();
-        hud.timeOfDay = timeOfDay;
-        hud.biome = hudDebug ? world.GetBiomeName(FloorToInt(eye.x), FloorToInt(eye.z)) : "";
-        hud.weather = weather.Name();
-        hud.renderDistance = world.RenderDistance();
-        hud.pendingWork = world.PendingWork();
-        hud.particleCount = static_cast<int>(particles.GetParticles().size());
-        hud.flying = player.IsFlying();
-        hud.underwater = underwater;
-        hud.seed = opt.seed;
-        hud.time = fp.time;
+        game->BuildFrame(fp, static_cast<float>(now - start), fpsSmoothed, frameMsSmoothed);
 
         // Automated runs (--frames): count frames only once the visible world finished loading.
         if (opt.maxFrames >= 0)
         {
-            bool loaded = world.PendingWork() == 0 || (Now() - loadedWaitStart) > 90.0;
+            bool loaded = game->PendingWork() == 0 || (Now() - loadedWaitStart) > 90.0;
             if (loaded) ++framesAfterLoad;
             if (framesAfterLoad >= opt.maxFrames && !opt.screenshot.empty() && !screenshotRequested)
             {
@@ -509,7 +458,7 @@ int main(int argc, char** argv)
             }
         }
 
-        renderer.RenderFrame(fp, particles.GetParticles());
+        renderer.RenderFrame(fp, game->Particles());
 
         if (opt.maxFrames >= 0 && framesAfterLoad > opt.maxFrames) break;
 
@@ -518,14 +467,13 @@ int main(int argc, char** argv)
         titleTimer += dt;
         if (titleTimer >= 0.5)
         {
-            Vec3 p = player.Position();
-            int hours = static_cast<int>(timeOfDay * 24.0f);
-            int minutes = static_cast<int>((timeOfDay * 24.0f - hours) * 60.0f);
+            Vec3 p = game->GetPlayer().Position();
+            int hours = static_cast<int>(fp.timeOfDay * 24.0f);
+            int minutes = static_cast<int>((fp.timeOfDay * 24.0f - hours) * 60.0f);
             wchar_t title[256];
-            swprintf(title, 256,
-                     L"Voxel Engine | %.0f FPS | pos %.1f %.1f %.1f | %02d:%02d | holding %hs%s | pending %d",
-                     fpsFrames / titleTimer, p.x, p.y, p.z, hours, minutes, GetBlockInfo(player.HeldBlock()).name,
-                     player.IsFlying() ? L" | flying" : L"", world.PendingWork());
+            swprintf(title, 256, L"Voxel Engine | %.0f FPS | pos %.1f %.1f %.1f | %02d:%02d | %hs | pending %d",
+                     fpsFrames / titleTimer, p.x, p.y, p.z, hours, minutes, DimensionName(game->GetWorld().GetDimension()),
+                     game->PendingWork());
             SetWindowTextW(g.hwnd, title);
             fpsFrames = 0;
             titleTimer = 0.0;
@@ -533,7 +481,8 @@ int main(int argc, char** argv)
     }
 
     SetMouseCaptured(false);
-    audio.Shutdown();
+    game->Shutdown();
+    game.reset();
     renderer.Shutdown();
     return 0;
 }

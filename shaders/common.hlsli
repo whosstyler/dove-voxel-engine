@@ -25,7 +25,21 @@ cbuffer FrameCB : register(b0)
     float4 gSelection;     // xyz block, w valid
     float4 gWind;          // xy dir, z strength, w water level
     float4 gWeather;       // x rain 0..1, y wetness 0..1, z cloud cover 0..1, w lightning flash 0..1
+    float4 gEnv;           // x Dimension id, y season phase 0..4 (spring, summer, autumn, winter), z snow cover 0..1,
+                           // w weather fog 0..1
+    float4 gEnv2;          // x snowfall 0..1, y heat haze 0..1, z damage flash 0..1, w Region id at the camera
 };
+
+// Dimension ids (src/world/Dimension.h)
+#define DIM_SURFACE 0
+#define DIM_CRYSTAL 1
+#define DIM_LOSTJUNGLE 2
+#define DIM_MAGMA 3
+#define DIM_DREAM 4
+#define DIM_SKY 5
+uint CurrentDimension() { return (uint)(gEnv.x + 0.5); }
+// True in the enclosed underground dimensions (no sun, no sky; fog/ambient come from the layer's palette).
+bool IsUndergroundDimension() { uint d = CurrentDimension(); return d >= DIM_CRYSTAL && d <= DIM_DREAM; }
 
 // Bound once per frame by the Renderer for VS, PS and CS.
 SamplerState gPointWrap : register(s0);              // block textures: point min/mag, linear mip, wrap

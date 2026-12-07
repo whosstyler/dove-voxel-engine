@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <string>
 
 #include "core/MathTypes.h"
 #include "world/Block.h"
@@ -18,6 +19,8 @@ struct InputState
     bool mousePressed[3] = {};
     int wheelSteps = 0; // +1 per notch away from the user
     bool captured = false;
+    float mouseX = 0.0f, mouseY = 0.0f; // cursor position in client pixels (meaningful while not captured)
+    std::string typed;                   // characters typed this frame (text fields)
 };
 
 // Things the player did that make a sound (consumed by the audio system through a cursor).
@@ -38,8 +41,9 @@ struct PlayerEvent
     float strength = 1.0f;
 };
 
-// First-person player: walking/sprinting/jumping with AABB collision, swimming, fly mode (F),
-// block breaking (LMB) / placing (RMB) / pick (MMB) via voxel raycast, hotbar (1-9, wheel).
+// First-person player: walking/sprinting/jumping with AABB collision, swimming, fly mode (debug, F6),
+// voxel raycast targeting. Breaking/placing is driven by Game (items, tools, systems) through
+// BreakTarget / PlaceAtTarget.
 class Player
 {
 public:
@@ -64,9 +68,31 @@ public:
     // Copies the events pushed since `cursor` (an opaque counter, start at 0) into out; advances cursor.
     // Events older than the internal ring (EVENT_RING) are dropped.
     int CopyEventsSince(uint32_t& cursor, PlayerEvent* out, int maxCount) const;
-    BlockId HeldBlock() const;
-    BlockId HotbarBlock(int slot) const; // slot 0..8
-    int HotbarSlot() const { return m_slot; }
+    int TargetNormalX() const { return m_targetNormal[0]; }
+    int TargetNormalY() const { return m_targetNormal[1]; }
+    int TargetNormalZ() const { return m_targetNormal[2]; }
+    float TargetDistance() const { return m_targetDist; }
+    Vec3 LookDir() const { return ForwardFromYawPitch(m_yaw, m_pitch); }
+    Vec3 Velocity() const { return m_vel; }
+    bool OnGround() const { return m_onGround; }
+    bool IsInWater() const { return m_inWater; }
+    bool IsSprinting() const { return m_sprinting; }
+    void SetFlying(bool on) { m_flying = on; }
+
+    // Breaks the targeted block (no tool rules: callers decide). Returns the broken block, Air if none.
+    BlockId BreakTarget(World& world, ParticleSystem& particles);
+    // Places `block` against the targeted face. False if there is no target, the cell is occupied or the
+    // block would intersect the player.
+    bool PlaceAtTarget(World& world, BlockId block, uint8_t meta = 0);
+    // Locks movement and look (modal UI, dialogue, cutscenes, sleeping). Physics keeps running.
+    void SetInputLocked(bool locked) { m_inputLocked = locked; }
+    bool InputLocked() const { return m_inputLocked; }
+    void ApplyImpulse(const Vec3& dv) { m_vel += dv; }
+    // Walk/sprint speed multiplier (tools, buffs, mud, dodge); reset by the caller.
+    void SetSpeedMultiplier(float m) { m_speedMul = m; }
+    void SetYawPitch(float yaw, float pitch);
+    // Pushes a sound/feedback event (read by audio through CopyEventsSince).
+    void PostEvent(PlayerEventType type, BlockId block, const Vec3& pos, float strength) { PushEvent(type, block, pos, strength); }
 
 private:
     Vec3 m_pos{0, 100, 0};
@@ -87,12 +113,11 @@ private:
     PlayerEvent m_events[EVENT_RING];
     uint32_t m_eventCount = 0;
     void PushEvent(PlayerEventType type, BlockId block, const Vec3& pos, float strength);
-    float m_breakCooldown = 0.0f;
-    float m_placeCooldown = 0.0f;
-    float m_lastJumpPress = -10.0f; // for double-tap space to toggle flying
     float m_time = 0.0f;
     bool m_hasTarget = false;
     int m_target[3] = {};
     int m_targetNormal[3] = {};
-    int m_slot = 0;
+    float m_targetDist = 0.0f;
+    bool m_inputLocked = false;
+    float m_speedMul = 1.0f;
 };

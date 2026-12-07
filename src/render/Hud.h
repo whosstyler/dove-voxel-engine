@@ -4,6 +4,7 @@
 #include <memory>
 
 #include "core/MathTypes.h"
+#include "ui/UiDraw.h"
 #include "world/Block.h"
 
 // Everything the HUD shows this frame (filled by main.cpp).
@@ -41,8 +42,9 @@ public:
     ~HudRenderer();
     bool Init(ID3D11Device* device, ID3D11ShaderResourceView* blockTextures);
     bool ReloadShaders(ID3D11Device* device);
+    // ui: game UI commands drawn on top of the HUD (may be null).
     void Render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* backBuffer, int width, int height,
-                const HudData& hud);
+                const HudData& hud, const UiDrawList* ui);
     void Shutdown();
 
 private:

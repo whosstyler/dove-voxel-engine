@@ -513,6 +513,26 @@ void ParticleSystem::SpawnBlockBreak(int x, int y, int z, BlockId id)
     }
 }
 
+void ParticleSystem::Spawn(const Particle& p) { PushParticle(m_particles, p); }
+
+void ParticleSystem::SpawnBurst(ParticleType type, const Vec3& pos, int count, const float color[4], float speed,
+                                float size, float life, float upBias, float spread)
+{
+    for (int i = 0; i < count; ++i)
+    {
+        Particle p;
+        Vec3 dir(RandRange(m_rng, -1.0f, 1.0f), RandRange(m_rng, -1.0f, 1.0f), RandRange(m_rng, -1.0f, 1.0f));
+        dir = Normalize(dir);
+        p.pos = pos + dir * RandRange(m_rng, 0.0f, spread);
+        p.vel = dir * (speed * RandRange(m_rng, 0.3f, 1.0f)) + Vec3(0.0f, upBias, 0.0f);
+        for (int c = 0; c < 4; ++c) p.color[c] = color[c];
+        p.size = size * RandRange(m_rng, 0.7f, 1.3f);
+        p.maxLife = p.life = life * RandRange(m_rng, 0.7f, 1.3f);
+        p.type = type;
+        PushParticle(m_particles, p);
+    }
+}
+
 void ParticleSystem::SpawnSplash(const Vec3& pos, float strength)
 {
     strength = Saturate(strength);

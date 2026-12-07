@@ -179,9 +179,12 @@ constexpr uint8_t FALLBACK_COLORS[][3] = {
     {104, 150, 56},  {50, 118, 44},   {50, 118, 44},   {200, 40, 40},   {130, 90, 56},   {70, 200, 230},
     {70, 100, 230},  {240, 240, 240}, {170, 110, 210}, {240, 110, 160}, {240, 160, 200}, {70, 54, 44},
     {96, 72, 42},    {156, 128, 40},  {156, 128, 40},  {166, 154, 64},  {166, 154, 64},  {62, 98, 40},
-    {62, 98, 40},    {206, 186, 92}};
-static_assert(sizeof(FALLBACK_COLORS) / sizeof(FALLBACK_COLORS[0]) == static_cast<size_t>(TextureId::Count),
-              "one fallback colour per texture layer");
+    {62, 98, 40},    {206, 186, 92},
+    // Later layers (Surface3 / Underworld / Gameplay sections) fall back to grey; no entry needed.
+};
+static_assert(sizeof(FALLBACK_COLORS) / sizeof(FALLBACK_COLORS[0]) <= static_cast<size_t>(TextureId::Count),
+              "at most one fallback colour per texture layer");
+constexpr size_t FALLBACK_COUNT = sizeof(FALLBACK_COLORS) / sizeof(FALLBACK_COLORS[0]);
 
 float SmoothStepF(float e0, float e1, float x) { return SmoothStep(e0, e1, x); }
 
@@ -567,7 +570,9 @@ struct Renderer::Impl
         D3D11_SUBRESOURCE_DATA init[layers];
         for (UINT i = 0; i < layers; ++i)
         {
-            texels[i] = FALLBACK_COLORS[i][0] | (FALLBACK_COLORS[i][1] << 8) | (FALLBACK_COLORS[i][2] << 16) | 0xFF000000u;
+            texels[i] = i < FALLBACK_COUNT ? FALLBACK_COLORS[i][0] | (FALLBACK_COLORS[i][1] << 8) |
+                                                 (FALLBACK_COLORS[i][2] << 16) | 0xFF000000u
+                                           : 0xFF808080u;
             init[i] = {&texels[i], 4, 4};
         }
         ComPtr<ID3D11Texture2D> tex;
@@ -672,6 +677,8 @@ struct Renderer::Impl
                            static_cast<float>(SEA_LEVEL) + WaterSurfaceHeight(0));
         fc.weather = XMFLOAT4(Clamp(f.rain, 0.0f, 1.0f), Clamp(f.wetness, 0.0f, 1.0f), Clamp(f.cloudCover, 0.0f, 1.0f),
                               Clamp(f.lightning, 0.0f, 1.0f));
+        fc.env = XMFLOAT4(static_cast<float>(f.dimension), f.seasonPhase, Saturate(f.snowCover), Saturate(f.fog));
+        fc.env2 = XMFLOAT4(Saturate(f.snowfall), Saturate(f.heat), Saturate(f.damageFlash), static_cast<float>(f.region));
 
         D3D11_MAPPED_SUBRESOURCE mapped;
         if (SUCCEEDED(ctx->Map(frameCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
@@ -1147,6 +1154,13 @@ void Renderer::RemoveChunkMesh(const ChunkCoord& coord)
     m->heightDirty = true;
 }
 
+void Renderer::ClearChunkMeshes()
+{
+    m->chunks.Clear();
+    m->impactsDirty = true;
+    m->heightDirty = true;
+}
+
 void Renderer::RenderFrame(const FrameParams& frame, const std::vector<Particle>& particles)
 {
     Impl& r = *m;
@@ -1175,7 +1189,7 @@ void Renderer::RenderFrame(const FrameParams& frame, const std::vector<Particle>
     r.Composite();
     if (r.hudReady && frame.hud.visible)
     {
-        r.hud.Render(r.ctx.Get(), r.backBufferRTV.Get(), r.width, r.height, frame.hud);
+        r.hud.Render(r.ctx.Get(), r.backBufferRTV.Get(), r.width, r.height, frame.hud, frame.ui);
         r.BindFrameResources();
     }
 

@@ -3,6 +3,7 @@
 #include <memory>
 
 #include "world/Chunk.h"
+#include "world/Dimension.h"
 
 // ---------------------------------------------------------------------------------------------
 // Procedural terrain generator. Generate() is a pure function of (seed, chunk coordinate): chunks
@@ -55,16 +56,24 @@ struct ColumnSample
     bool frozen = false;      // the top water block is ice
 };
 
-class WorldGen
+// Maps a surface biome onto the shared Region vocabulary.
+Region BiomeToRegion(Biome b);
+
+// The Surface dimension's generator.
+class WorldGen final : public ChunkGenerator
 {
 public:
     explicit WorldGen(uint32_t seed);
-    ~WorldGen();
+    ~WorldGen() override;
     WorldGen(const WorldGen&) = delete;
     WorldGen& operator=(const WorldGen&) = delete;
 
     // Fills `chunk` (chunk.coord must be set; blocks/meta are overwritten). Thread-safe.
-    void Generate(Chunk& chunk) const;
+    void Generate(Chunk& chunk) const override;
+    const char* BiomeName(int x, int z) const override;
+    Region GetRegion(int x, int y, int z) const override;
+    void FindStructures(int minX, int minZ, int maxX, int maxZ, std::vector<StructureInfo>& out) const override;
+    Vec3 FindArrival(int x, int z, bool fromAbove) const override;
 
     // Terrain column at block (x, z), without features. Thread-safe; for maps, tests and spawning.
     ColumnSample SampleColumn(int x, int z) const;

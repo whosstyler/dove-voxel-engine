@@ -12,7 +12,6 @@
 
 #include "core/Log.h"
 #include "world/WaterSim.h"
-#include "world/WorldGen.h"
 
 namespace
 {
@@ -68,12 +67,24 @@ int ComputeTopY(const Chunk& c)
 
 struct World::Impl : public WaterSim::Host
 {
-    explicit Impl(uint32_t s, int rd) : seed(s), renderDistance(std::max(2, rd)), gen(s) {}
+    Impl(uint32_t s, int rd, Dimension d)
+        : seed(s), renderDistance(std::max(2, rd)), dimension(d), genPtr(CreateGenerator(d, s)), gen(*genPtr)
+    {
+    }
 
     uint32_t seed;
     int renderDistance;
-    WorldGen gen;
+    Dimension dimension;
+    std::unique_ptr<ChunkGenerator> genPtr;
+    const ChunkGenerator& gen;
     WaterSim water;
+
+    // ---- Persistent edits (player / game changes), re-applied when a chunk is generated again ----
+    std::unordered_map<ChunkCoord, std::unordered_map<int, std::pair<BlockId, uint8_t>>, ChunkCoordHash> edits;
+
+    // ---- Structure cache: per 256x256-block cell ----
+    static constexpr int STRUCT_CELL = 256;
+    std::unordered_map<ChunkCoord, std::vector<StructureInfo>, ChunkCoordHash> structCache;
 
     // ---- Main-thread state ----
     std::unordered_map<ChunkCoord, ChunkSlot, ChunkCoordHash> chunks;
@@ -315,10 +326,27 @@ struct World::Impl : public WaterSim::Host
             ChunkCoord c = ch->coord;
             requested.erase(c);
             if (!InRadius(c.x - center.x, c.z - center.z, keepR) || chunks.count(c)) continue;
+            auto ed = edits.find(c);
+            if (ed != edits.end())
+                for (const auto& [idx, v] : ed->second)
+                {
+                    ch->blocks[idx] = v.first;
+                    ch->meta[idx] = v.second;
+                }
             ChunkSlot slot;
             slot.topY = ComputeTopY(*ch);
             slot.chunk = std::move(ch);
             chunks.emplace(c, std::move(slot));
+            if (ed != edits.end())
+            {
+                lastChunk = nullptr;
+                for (const auto& [idx, v] : ed->second)
+                {
+                    const int lx = idx % CHUNK_SIZE_X, lz = (idx / CHUNK_SIZE_X) % CHUNK_SIZE_Z,
+                              y = idx / (CHUNK_SIZE_X * CHUNK_SIZE_Z);
+                    water.WakeAround(*this, c.x * CHUNK_SIZE_X + lx, y, c.z * CHUNK_SIZE_Z + lz);
+                }
+            }
             // A chunk is only meshed once all 8 neighbours exist, so no neighbour needs a remesh here.
         }
         for (auto& r : newMeshes)
@@ -476,7 +504,8 @@ struct World::Impl : public WaterSim::Host
     }
 };
 
-World::World(uint32_t seed, int renderDistanceChunks) : m(std::make_unique<Impl>(seed, renderDistanceChunks))
+World::World(uint32_t seed, int renderDistanceChunks, Dimension dimension)
+    : m(std::make_unique<Impl>(seed, renderDistanceChunks, dimension))
 {
     m->StartWorkers();
 }
@@ -504,10 +533,12 @@ bool World::IsBlockLoaded(int x, int z) const { return m->FindChunk(ChunkCoordFr
 
 bool World::IsChunkLoaded(const ChunkCoord& c) const { return m->FindChunk(c) != nullptr; }
 
-void World::SetBlock(int x, int y, int z, BlockId id, uint8_t meta)
+void World::SetBlock(int x, int y, int z, BlockId id, uint8_t meta, bool persistent)
 {
     if (y < 0 || y >= CHUNK_HEIGHT || !m->FindChunk(ChunkCoordFromBlock(x, z))) return;
     m->SetBlockRaw(x, y, z, id, meta);
+    if (persistent)
+        m->edits[ChunkCoordFromBlock(x, z)][ChunkIndex(FloorMod(x, CHUNK_SIZE_X), y, FloorMod(z, CHUNK_SIZE_Z))] = {id, meta};
     m->water.WakeAround(*m, x, y, z);
 }
 
@@ -521,7 +552,63 @@ int World::GetSurfaceHeight(int x, int z) const
     return -1;
 }
 
-const char* World::GetBiomeName(int x, int z) const { return BiomeName(m->gen.SampleColumn(x, z).biome); }
+const char* World::GetBiomeName(int x, int z) const { return m->gen.BiomeName(x, z); }
+
+Region World::GetRegion(int x, int y, int z) const { return m->gen.GetRegion(x, y, z); }
+
+Dimension World::GetDimension() const { return m->dimension; }
+
+const ChunkGenerator& World::Generator() const { return m->gen; }
+
+void World::FindStructures(int minX, int minZ, int maxX, int maxZ, std::vector<StructureInfo>& out) const
+{
+    const int S = Impl::STRUCT_CELL;
+    const size_t first = out.size();
+    for (int cz = FloorDiv(minZ, S); cz <= FloorDiv(maxZ, S); ++cz)
+        for (int cx = FloorDiv(minX, S); cx <= FloorDiv(maxX, S); ++cx)
+        {
+            auto it = m->structCache.find({cx, cz});
+            if (it == m->structCache.end())
+            {
+                std::vector<StructureInfo> found;
+                m->gen.FindStructures(cx * S, cz * S, cx * S + S - 1, cz * S + S - 1, found);
+                it = m->structCache.emplace(ChunkCoord{cx, cz}, std::move(found)).first;
+            }
+            for (const auto& s : it->second)
+            {
+                if (s.maxX < minX || s.minX > maxX || s.maxZ < minZ || s.minZ > maxZ) continue;
+                bool dup = false;
+                for (size_t i = first; i < out.size() && !dup; ++i) dup = out[i].id == s.id;
+                if (!dup) out.push_back(s);
+            }
+        }
+}
+
+void World::ExportEdits(std::vector<BlockEdit>& out) const
+{
+    for (const auto& [c, map] : m->edits)
+        for (const auto& [idx, v] : map)
+        {
+            BlockEdit e;
+            e.x = c.x * CHUNK_SIZE_X + idx % CHUNK_SIZE_X;
+            e.z = c.z * CHUNK_SIZE_Z + (idx / CHUNK_SIZE_X) % CHUNK_SIZE_Z;
+            e.y = idx / (CHUNK_SIZE_X * CHUNK_SIZE_Z);
+            e.id = v.first;
+            e.meta = v.second;
+            out.push_back(e);
+        }
+}
+
+void World::ImportEdits(const std::vector<BlockEdit>& edits)
+{
+    for (const auto& e : edits)
+    {
+        if (e.y < 0 || e.y >= CHUNK_HEIGHT) continue;
+        const ChunkCoord c = ChunkCoordFromBlock(e.x, e.z);
+        m->edits[c][ChunkIndex(FloorMod(e.x, CHUNK_SIZE_X), e.y, FloorMod(e.z, CHUNK_SIZE_Z))] = {e.id, e.meta};
+        if (m->FindChunk(c)) SetBlock(e.x, e.y, e.z, e.id, e.meta, false);
+    }
+}
 
 void World::TakeReadyMeshes(std::vector<std::unique_ptr<ChunkMesh>>& out)
 {

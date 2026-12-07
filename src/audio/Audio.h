@@ -12,6 +12,17 @@ struct AudioFrame
     float lightning = 0.0f;  // 0..1 flash (spikes to 1 on a strike; thunder follows after a delay)
     bool underwater = false;
     float masterVolume = 1.0f;
+    // ---- life-sim context (music / ambience selection) ----
+    int region = 2;          // Region (world/Dimension.h) at the player
+    int dimension = 0;       // Dimension
+    int season = 0;          // Season 0..3
+    float snowfall = 0.0f;   // 0..1
+    float danger = 0.0f;     // 0..1 nearby hostiles / dungeon
+    bool inVillage = false;
+    bool bossFight = false;
+    bool indoors = false;
+    bool uiOpen = false;     // a menu is open (duck ambience slightly)
+    const char* musicOverride = nullptr;
 };
 
 // Procedural ambient + effect audio on XAudio2 (no sound files): positional waterfall roar and rivers,

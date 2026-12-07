@@ -28,5 +28,10 @@ struct alignas(16) FrameConstants
     DirectX::XMFLOAT4 wind;                // xy = wind direction (XZ), z = strength, w = water level (SEA_LEVEL + 0.889)
     DirectX::XMFLOAT4 weather;             // x = rain 0..1, y = surface wetness 0..1 (lags rain), z = cloud cover 0..1,
                                            // w = lightning flash 0..1 (spikes to 1, decays over ~0.3 s)
+    DirectX::XMFLOAT4 env;                 // x = Dimension id (world/Dimension.h), y = season phase 0..4 (0 spring,
+                                           // 1 summer, 2 autumn, 3 winter; fractional = blending into the next),
+                                           // z = ground snow cover 0..1, w = weather fog density 0..1
+    DirectX::XMFLOAT4 env2;                // x = snowfall 0..1 (precipitation falling as snow), y = heat haze 0..1,
+                                           // z = damage flash 0..1 (red vignette), w = Region id at the camera
 };
 static_assert(sizeof(FrameConstants) % 16 == 0, "cbuffer size must be a multiple of 16");

@@ -82,6 +82,13 @@ enum class TextureId : uint8_t
     SwampGrassTop,
     SwampGrassSide,
     DryTallGrass,
+
+    // ---- Surface3 (surface biomes, villages, monuments) ----
+
+    // ---- Underworld (caves, crystal, lost jungle, magma, dream, sky) ----
+
+    // ---- Gameplay (crops, furniture, ores, dungeon blocks) ----
+
     Count
 };
 
@@ -147,6 +154,13 @@ enum class BlockId : uint8_t
     DryGrass,
     SwampGrass,
     DryTallGrass,
+
+    // ---- Surface3 (surface biomes, villages, monuments) ----
+
+    // ---- Underworld (caves, crystal, lost jungle, magma, dream, sky) ----
+
+    // ---- Gameplay (crops, furniture, ores, dungeon blocks) ----
+
     Count
 };
 

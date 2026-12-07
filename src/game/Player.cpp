@@ -33,13 +33,7 @@ constexpr float FLY_SPRINT_SPEED = 30.0f;
 constexpr float GRAVITY = 28.0f;
 constexpr float TERMINAL_VELOCITY = -78.0f;
 constexpr float JUMP_VELOCITY = 8.4f;
-constexpr float REACH = 6.0f;
-constexpr float REPEAT_DELAY = 0.25f;
-
-// Default hotbar (Player.h has no storage for it; there is a single player).
-BlockId g_hotbar[9] = {BlockId::Stone,  BlockId::Cobblestone, BlockId::Planks,
-                       BlockId::OakLog, BlockId::Glass,       BlockId::Glowstone,
-                       BlockId::Sand,   BlockId::Water,       BlockId::OakLeaves};
+constexpr float REACH = 5.0f;
 
 bool IsSolidAt(const World& world, int x, int y, int z)
 {
@@ -146,6 +140,7 @@ struct RayHit
     bool hit = false;
     int cell[3] = {};
     int normal[3] = {};
+    float dist = 0.0f;
 };
 
 // Amanatides-Woo voxel traversal. Skips air and water; plants count as targets.
@@ -185,6 +180,7 @@ RayHit Raycast(const World& world, const Vec3& origin, const Vec3& dir, float ma
         if (id != BlockId::Air && id != BlockId::Water)
         {
             r.hit = true;
+            r.dist = t;
             for (int i = 0; i < 3; ++i)
             {
                 r.cell[i] = cell[i];
@@ -209,8 +205,8 @@ float Approach(float cur, float target, float rate, float dt)
 
 bool IsTreeOrHazard(BlockId id)
 {
-    return id == BlockId::OakLeaves || id == BlockId::BirchLeaves || id == BlockId::SpruceLeaves ||
-           id == BlockId::Cactus || id == BlockId::Ice;
+    const BlockInfo& bi = GetBlockInfo(id);
+    return bi.foliageFaces == 0x3F || id == BlockId::Cactus || id == BlockId::Ice; // leaves: all faces foliage
 }
 
 // Finds the standing y (feet) for dry land in column (x,z); false if unsuitable.
@@ -320,8 +316,59 @@ int Player::CopyEventsSince(uint32_t& cursor, PlayerEvent* out, int maxCount) co
     return n;
 }
 
-BlockId Player::HeldBlock() const { return g_hotbar[m_slot]; }
-BlockId Player::HotbarBlock(int slot) const { return g_hotbar[(slot % 9 + 9) % 9]; }
+void Player::SetYawPitch(float yaw, float pitch)
+{
+    m_yaw = yaw;
+    m_pitch = Clamp(pitch, -MAX_PITCH, MAX_PITCH);
+}
+
+BlockId Player::BreakTarget(World& world, ParticleSystem& particles)
+{
+    if (!m_hasTarget) return BlockId::Air;
+    int tx = m_target[0], ty = m_target[1], tz = m_target[2];
+    BlockId id = world.GetBlock(tx, ty, tz);
+    if (id == BlockId::Air || id == BlockId::Bedrock || id == BlockId::Water) return BlockId::Air;
+    // Tall two-block plants come down together.
+    if (id == BlockId::Reeds && world.GetBlock(tx, ty + 1, tz) == BlockId::ReedsTop) world.SetBlock(tx, ty + 1, tz, BlockId::Air);
+    if (id == BlockId::ReedsTop && world.GetBlock(tx, ty - 1, tz) == BlockId::Reeds) world.SetBlock(tx, ty - 1, tz, BlockId::Air);
+    world.SetBlock(tx, ty, tz, BlockId::Air);
+    particles.SpawnBlockBreak(tx, ty, tz, id);
+    PushEvent(PlayerEventType::Break, id, Vec3(tx + 0.5f, ty + 0.5f, tz + 0.5f), 1.0f);
+    m_hasTarget = false; // re-targeted next Update
+    return id;
+}
+
+bool Player::PlaceAtTarget(World& world, BlockId held, uint8_t meta)
+{
+    if (!m_hasTarget) return false;
+    int tx = m_target[0], ty = m_target[1], tz = m_target[2];
+    // Replaceable target (grass tufts, flat petals): place into it instead of against it.
+    BlockId targetId = world.GetBlock(tx, ty, tz);
+    RenderType trt = GetBlockInfo(targetId).render;
+    int px, py, pz;
+    if (trt == RenderType::Cross || trt == RenderType::Flat)
+        px = tx, py = ty, pz = tz;
+    else
+    {
+        bool hasNormal = m_targetNormal[0] || m_targetNormal[1] || m_targetNormal[2];
+        if (!hasNormal) return false;
+        px = tx + m_targetNormal[0], py = ty + m_targetNormal[1], pz = tz + m_targetNormal[2];
+    }
+    if (py < 0 || py >= CHUNK_HEIGHT || !world.IsBlockLoaded(px, pz)) return false;
+    BlockId cur = world.GetBlock(px, py, pz);
+    RenderType rt = GetBlockInfo(cur).render;
+    if (cur != BlockId::Air && cur != BlockId::Water && rt != RenderType::Cross && rt != RenderType::Flat) return false;
+    if (GetBlockInfo(held).solid)
+    {
+        bool overlap = m_pos.x - HALF_W < px + 1 && m_pos.x + HALF_W > px && m_pos.y < py + 1 && m_pos.y + HEIGHT > py &&
+                       m_pos.z - HALF_W < pz + 1 && m_pos.z + HALF_W > pz;
+        if (overlap) return false;
+    }
+    world.SetBlock(px, py, pz, held, meta);
+    PushEvent(PlayerEventType::Place, held, Vec3(px + 0.5f, py + 0.5f, pz + 0.5f), 1.0f);
+    m_hasTarget = false;
+    return true;
+}
 
 Vec3 Player::EyePosition() const
 {
@@ -349,7 +396,7 @@ void Player::Update(World& world, ParticleSystem& particles, const InputState& i
     m_time += dt;
 
     // ---- Look ----
-    if (input.captured)
+    if (input.captured && !m_inputLocked)
     {
         m_yaw += input.mouseDX * MOUSE_SENS;
         m_pitch = Clamp(m_pitch - input.mouseDY * MOUSE_SENS, -MAX_PITCH, MAX_PITCH);
@@ -357,34 +404,17 @@ void Player::Update(World& world, ParticleSystem& particles, const InputState& i
         if (m_yaw < -PI) m_yaw += 2.0f * PI;
     }
 
-    // ---- Hotbar ----
-    for (int i = 0; i < 9; ++i)
-        if (input.keyPressed['1' + i]) m_slot = i;
-    if (input.wheelSteps != 0) m_slot = FloorMod(m_slot - input.wheelSteps, 9);
-
-    // ---- Fly toggle: F, or double-tap space ----
-    if (input.keyPressed['F']) m_flying = !m_flying;
-    if (input.keyPressed[KEY_SPACE])
-    {
-        if (m_time - m_lastJumpPress < 0.3f)
-        {
-            m_flying = !m_flying;
-            m_lastJumpPress = -10.0f;
-        }
-        else
-            m_lastJumpPress = m_time;
-    }
-
-    // ---- Wish direction ----
-    bool sneak = input.keyDown[KEY_SHIFT];
-    bool space = input.keyDown[KEY_SPACE];
-    float fwd = (input.keyDown['W'] ? 1.0f : 0.0f) - (input.keyDown['S'] ? 1.0f : 0.0f);
-    float strafe = (input.keyDown['D'] ? 1.0f : 0.0f) - (input.keyDown['A'] ? 1.0f : 0.0f);
+    // ---- Wish direction (fly mode is toggled by Game, F6) ----
+    const bool ctl = !m_inputLocked;
+    bool sneak = ctl && input.keyDown[KEY_SHIFT];
+    bool space = ctl && input.keyDown[KEY_SPACE];
+    float fwd = ctl ? (input.keyDown['W'] ? 1.0f : 0.0f) - (input.keyDown['S'] ? 1.0f : 0.0f) : 0.0f;
+    float strafe = ctl ? (input.keyDown['D'] ? 1.0f : 0.0f) - (input.keyDown['A'] ? 1.0f : 0.0f) : 0.0f;
     float sy = std::sin(m_yaw), cy = std::cos(m_yaw);
     Vec3 wish(sy * fwd + cy * strafe, 0.0f, cy * fwd - sy * strafe);
     bool moving = (fwd != 0.0f || strafe != 0.0f);
     if (moving) wish = Normalize(wish);
-    m_sprinting = input.keyDown[KEY_CONTROL] && moving && (!sneak || m_flying);
+    m_sprinting = ctl && input.keyDown[KEY_CONTROL] && moving && (!sneak || m_flying);
 
     // ---- Physics (skipped while our own column hasn't streamed in) ----
     const float vyStart = m_vel.y; // falling speed going into this frame (for landing sounds)
@@ -416,7 +446,7 @@ void Player::Update(World& world, ParticleSystem& particles, const InputState& i
             }
             else
             {
-                float speed = swimming ? SWIM_SPEED : sneak ? SNEAK_SPEED : m_sprinting ? SPRINT_SPEED : WALK_SPEED;
+                float speed = (swimming ? SWIM_SPEED : sneak ? SNEAK_SPEED : m_sprinting ? SPRINT_SPEED : WALK_SPEED) * m_speedMul;
                 float rate;
                 if (m_onGround) rate = 11.0f;
                 else if (swimming) rate = 3.5f;
@@ -538,58 +568,12 @@ void Player::Update(World& world, ParticleSystem& particles, const InputState& i
     Vec3 look = ForwardFromYawPitch(m_yaw, m_pitch);
     RayHit hit = Raycast(world, eye, look, REACH);
     m_hasTarget = hit.hit;
+    m_targetDist = hit.dist;
     if (hit.hit)
         for (int i = 0; i < 3; ++i)
         {
             m_target[i] = hit.cell[i];
             m_targetNormal[i] = hit.normal[i];
         }
-
-    // ---- Interaction ----
-    m_breakCooldown = std::max(0.0f, m_breakCooldown - dt);
-    m_placeCooldown = std::max(0.0f, m_placeCooldown - dt);
-    if (!input.captured || !hit.hit) return;
-
-    int tx = hit.cell[0], ty = hit.cell[1], tz = hit.cell[2];
-    BlockId targetId = world.GetBlock(tx, ty, tz);
-
-    if (input.mousePressed[0] || (input.mouseDown[0] && m_breakCooldown <= 0.0f))
-    {
-        if (targetId != BlockId::Bedrock)
-        {
-            world.SetBlock(tx, ty, tz, BlockId::Air);
-            particles.SpawnBlockBreak(tx, ty, tz, targetId);
-            PushEvent(PlayerEventType::Break, targetId, Vec3(tx + 0.5f, ty + 0.5f, tz + 0.5f), 1.0f);
-        }
-        m_breakCooldown = REPEAT_DELAY;
-        return; // the target changed; wait for the next frame's raycast
-    }
-
-    if (input.mousePressed[2])
-    {
-        if (targetId != BlockId::Bedrock) g_hotbar[m_slot] = targetId;
-        return;
-    }
-
-    if (input.mousePressed[1] || (input.mouseDown[1] && m_placeCooldown <= 0.0f))
-    {
-        m_placeCooldown = REPEAT_DELAY;
-        bool hasNormal = hit.normal[0] || hit.normal[1] || hit.normal[2];
-        int px = tx + hit.normal[0], py = ty + hit.normal[1], pz = tz + hit.normal[2];
-        BlockId held = HeldBlock();
-        if (!hasNormal || py < 0 || py >= CHUNK_HEIGHT || !world.IsBlockLoaded(px, pz)) return;
-        BlockId cur = world.GetBlock(px, py, pz);
-        RenderType rt = GetBlockInfo(cur).render;
-        if (cur != BlockId::Air && cur != BlockId::Water && rt != RenderType::Cross) return;
-        if (GetBlockInfo(held).solid)
-        {
-            // Must not intersect the player's AABB.
-            bool overlap = m_pos.x - HALF_W < px + 1 && m_pos.x + HALF_W > px &&
-                           m_pos.y < py + 1 && m_pos.y + HEIGHT > py &&
-                           m_pos.z - HALF_W < pz + 1 && m_pos.z + HALF_W > pz;
-            if (overlap) return;
-        }
-        world.SetBlock(px, py, pz, held, 0); // water is placed as a source (meta 0)
-        PushEvent(PlayerEventType::Place, held, Vec3(px + 0.5f, py + 0.5f, pz + 0.5f), 1.0f);
-    }
+    (void)particles;
 }

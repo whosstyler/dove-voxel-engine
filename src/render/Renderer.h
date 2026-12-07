@@ -7,6 +7,9 @@
 #include "core/MathTypes.h"
 #include "game/Particle.h"
 #include "render/Hud.h"
+#include "render/RenderBox.h"
+#include "ui/UiDraw.h"
+#include "world/Dimension.h"
 #include "world/Chunk.h"
 
 struct ChunkMesh;
@@ -29,6 +32,22 @@ struct FrameParams
     float cloudCover = 0.35f; // 0..1
     float lightning = 0.0f;   // 0..1 flash
     HudData hud;              // drawn after post-processing when hud.visible
+
+    // ---- World / season / environment (FrameConstants::env, env2) ----
+    Dimension dimension = Dimension::Surface;
+    float seasonPhase = 0.5f;  // 0..4: spring, summer, autumn, winter (fraction blends to the next)
+    float snowCover = 0.0f;    // 0..1 ground snow accumulation (winter / snowfall)
+    float fog = 0.0f;          // 0..1 weather fog
+    float snowfall = 0.0f;     // 0..1 precipitation falling as snow (rain stays the rain amount)
+    float heat = 0.0f;         // 0..1 heat haze (desert noon, magma depths)
+    float damageFlash = 0.0f;  // 0..1 red hurt vignette
+    Region region = Region::Plains; // region at the camera
+
+    // ---- Entities / props / effects (see render/RenderBox.h); null = none ----
+    const std::vector<RenderBox>* boxes = nullptr;
+    const std::vector<PointLight>* lights = nullptr;
+    // ---- 2D UI drawn after the HUD (game screens, dialogue, menus); null = none ----
+    const UiDrawList* ui = nullptr;
 };
 
 // DirectX 11 renderer. Pipeline per frame:
@@ -51,6 +70,8 @@ public:
     // Replaces the GPU mesh for mesh.coord (an empty mesh removes it).
     void UploadChunkMesh(const ChunkMesh& mesh);
     void RemoveChunkMesh(const ChunkCoord& coord);
+    // Drops every chunk mesh (dimension change).
+    void ClearChunkMeshes();
 
     void RenderFrame(const FrameParams& frame, const std::vector<Particle>& particles);
 

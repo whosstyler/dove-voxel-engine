@@ -1134,6 +1134,12 @@ void PaintSwampGrassTop(Img& im) { PaintGrassTopPal(im, kSwampGrass, 5, C(52, 56
 void PaintSwampGrassSide(Img& im) { PaintGrassSide(im, kSwampGrass); }
 void PaintDryTallGrass(Img& im) { PaintTallGrassP(im, C(112, 98, 42), C(132, 116, 48), C(206, 186, 92), C(236, 216, 128)); }
 
+// ================================================================================================ Surface3 painters
+
+// ================================================================================================ Underworld painters
+
+// ================================================================================================ Gameplay painters
+
 using Painter = void (*)(Img&);
 Painter GetPainter(TextureId id)
 {
@@ -1204,6 +1210,13 @@ Painter GetPainter(TextureId id)
     case TextureId::Bedrock: return PaintBedrock;
     case TextureId::Glowstone: return PaintGlowstone;
     case TextureId::MossyStone: return PaintMossyStone;
+
+    // ---- Surface3 ----
+
+    // ---- Underworld ----
+
+    // ---- Gameplay ----
+
     default: return PaintStone;
     }
 }

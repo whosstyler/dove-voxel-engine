@@ -148,6 +148,13 @@ std::array<BlockInfo, static_cast<size_t>(BlockId::Count)> BuildTable()
     grassVariant(BlockId::DryGrass, "Dry Grass", T::DryGrassSide, T::DryGrassTop);
     grassVariant(BlockId::SwampGrass, "Swamp Grass", T::SwampGrassSide, T::SwampGrassTop);
     set(BlockId::DryTallGrass, Plant("Dry Grass Tuft", T::DryTallGrass));
+
+    // ---- Surface3 (surface biomes, villages, monuments) ----
+
+    // ---- Underworld (caves, crystal, lost jungle, magma, dream, sky) ----
+
+    // ---- Gameplay (crops, furniture, ores, dungeon blocks) ----
+
     return t;
 }
 } // namespace
