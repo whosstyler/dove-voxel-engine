@@ -101,15 +101,15 @@ float FresnelSchlick(float cosTheta, float F0)
     return F0 + (1.0 - F0) * m2 * m2 * m;
 }
 
-// Animated caustics on surfaces under the water surface (water level = gWind.w). Two drifting noise
+// Animated caustics on surfaces under a water surface at height waterLevel. Two drifting noise
 // fields; light focuses where they are equal, which draws a moving web of bright lines. The pattern
 // is projected along the light direction from the surface. Returns a multiplier with mean ~1.
-float Caustics(float3 wp, float dist)
+float Caustics(float3 wp, float dist, float waterLevel)
 {
     float3 L = ShadowLightDir();
     float t = gCameraPos.w;
     float lowSun = saturate(L.y * 2.5); // a low sun smears the pattern: fade it
-    float2 p = wp.xz + L.xz / max(L.y, 0.2) * (gWind.w - wp.y);
+    float2 p = wp.xz + L.xz / max(L.y, 0.2) * (waterLevel - wp.y);
     float a = gWaterNoise.SampleLevel(gLinearWrap, p * 0.085 + float2(t * 0.019, t * 0.011), 0).b;
     float b = gWaterNoise.SampleLevel(gLinearWrap, p * 0.110 + float2(-t * 0.014, t * 0.021) + 0.43, 0).b;
     float c = gWaterNoise.SampleLevel(gLinearWrap, p * 0.230 + float2(t * 0.031, -t * 0.017) + 0.71, 0).b;

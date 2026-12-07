@@ -67,6 +67,8 @@ public:
     // Chunks overlapping an orthographic shadow volume (xy inside [-1,1], not entirely beyond the far
     // plane; anything in front of the near plane is kept because it is pancaked onto it).
     void GatherShadowCasters(DirectX::FXMMATRIX shadowViewProj, std::vector<const GpuChunk*>& out) const;
+    // Chunks whose columns overlap x in [minX, maxX), z in [minZ, maxZ) (top-down height maps).
+    void GatherArea(int minX, int minZ, int maxX, int maxZ, std::vector<const GpuChunk*>& out) const;
     // Waterfall impact points with x in [minX, maxX) and z in [minZ, maxZ).
     void GatherImpacts(int minX, int minZ, int maxX, int maxZ, std::vector<WaterImpact>& out) const;
 

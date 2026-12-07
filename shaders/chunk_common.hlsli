@@ -15,8 +15,12 @@ struct ChunkVSIn
 // Per-pass constants owned by the Renderer (src/render/Renderer.cpp, PassConstants).
 cbuffer PassCB : register(b1)
 {
-    float4 gFoamMap; // xy = world XZ of the waterfall foam map origin, z = 1 / map size in blocks
-    uint4 gPassInfo; // x = shadow cascade being rendered
+    float4 gFoamMap;   // xy = world XZ of the waterfall foam map origin, z = 1 / map size in blocks
+    uint4 gPassInfo;   // x = shadow cascade being rendered
+    float4 gHeightMap; // top-down height maps (weather.hlsli): xy = world XZ of texel (0,0), z = 1 / size,
+                       // w = size in blocks (0 = not built yet)
+    float4 gHeightMapY; // x = world y stored as depth 0, y = world y range covered by depth 0..1
+    row_major float4x4 gHeightViewProj; // top-down orthographic projection used to render the height maps
 };
 
 // Wind sway for leaves (whole block) and plants (top vertices only). The offset is a smooth function

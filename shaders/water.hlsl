@@ -8,9 +8,9 @@
 //             Surfaces seen from below: Snell's window with total internal reflection.
 // Resources: t1 shadow maps, t2 scene colour copy, t3 scene depth copy (both taken before water),
 //            t4 water noise, t5 waterfall impact foam map (r = intensity, g / b = lowest / highest impact
-//            height / 255 of the impacts reaching the texel).
-#include "chunk_common.hlsli"
-#include "lighting.hlsli"
+//            height / 255 of the impacts reaching the texel), t6 / t7 top-down height maps (weather.hlsli).
+// Rain: raindrop rings on open water (not under roofs or in caves).
+#include "weather.hlsli"
 
 Texture2D gSceneColor : register(t2);
 Texture2D<float> gSceneDepth : register(t3);
@@ -110,6 +110,16 @@ float3 SurfaceNormal(float3 wp, float3 dpx, float3 dpy, float2 flow, out float f
     float4 n = n0 * w0 + n1 * (1.0 - w0);
     float detailH = H3 * (1.0 + 2.5 * saturate(speed));
     s += (n.rg * 2.0 - 1.0) * WATER_NOISE_SLOPE_RANGE * (detailH / S3);
+
+    // raindrop rings where rain reaches the water, faded out with distance before they alias
+    [branch] if (gWeather.x > 0.01)
+    {
+        float fade = saturate(1.0 - length(gCameraPos.xyz - wp) / 48.0);
+        int2 texel;
+        float open = 1.0;
+        if (HeightMapTexel(xz, texel)) open = saturate((wp.y - OccluderHeight(texel)) * 3.0 + 1.0);
+        [branch] if (fade * open > 0.0) s += RainRippleSlope(xz, t, gWeather.x) * (fade * open);
+    }
 
     // fast water churns white in streaks stretched along its flow (same two-phase advection, in a
     // flow-aligned frame)
@@ -368,7 +378,7 @@ float4 PSMain(VSOut i, bool frontFace : SV_IsFrontFace) : SV_Target
     px.sky = i.light.x;
 
     float3 facing = frontFace ? px.faceN : -px.faceN;
-    px.sunVis = ShadowFactor(px.wp, facing, px.viewZ) * smoothstep(0.0, 0.2, px.sky);
+    px.sunVis = ShadowFactor(px.wp, facing, px.viewZ) * smoothstep(0.0, 0.2, px.sky) * CloudShadow(px.wp);
 
     bool falling = (i.flags & VFLAG_FALLING) != 0 && abs(px.faceN.y) < 0.5;
     // side faces of still water on a cascade's ledges (inside the impact zone) spill over like the

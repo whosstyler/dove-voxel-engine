@@ -32,13 +32,28 @@ constexpr DXGI_FORMAT HDR_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 constexpr DXGI_FORMAT BACKBUFFER_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr DXGI_FORMAT BACKBUFFER_RTV_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
 constexpr float NEAR_PLANE = 0.05f;
-constexpr UINT SRV_SLOTS = 6; // t0..t5 used by the scene passes
+constexpr UINT SRV_SLOTS = 8; // t0..t7 used by the scene passes
+
+// Camera-centred top-down height maps (shaders/weather.hlsli): one texel per block column, re-rendered when
+// the camera crosses a HEIGHT_MAP_SNAP grid line or chunk meshes change. Depth 0 = HEIGHT_MAP_TOP,
+// depth 1 = HEIGHT_MAP_TOP - HEIGHT_MAP_RANGE (cleared = no surface).
+constexpr int HEIGHT_MAP_SIZE = 256;
+constexpr int HEIGHT_MAP_SNAP = 16;
+constexpr float HEIGHT_MAP_TOP = static_cast<float>(CHUNK_HEIGHT + 8);
+constexpr float HEIGHT_MAP_RANGE = static_cast<float>(CHUNK_HEIGHT + 72);
+
+// Rain instance counts at full intensity (shaders/rain.hlsl); scaled by gWeather.x.
+constexpr float RAIN_DROPS = 14000.0f;
+constexpr float RAIN_SPLASHES = 1400.0f;
 
 // Mirrors `cbuffer PassCB : register(b1)` in shaders/chunk_common.hlsli.
 struct PassConstants
 {
     XMFLOAT4 foamMap;     // xy = foam map origin (world XZ), z = 1 / size in blocks
     uint32_t passInfo[4]; // x = shadow cascade
+    XMFLOAT4 heightMap;   // xy = height map origin (world XZ), z = 1 / size, w = size (0 = not built yet)
+    XMFLOAT4 heightMapY;  // x = world y at depth 0, y = world y range of depth 0..1
+    XMFLOAT4X4 heightViewProj;
 };
 static_assert(sizeof(PassConstants) % 16 == 0, "cbuffer size must be a multiple of 16");
 
@@ -49,7 +64,9 @@ struct ParticleInstance
     float velFade[4]; // xyz velocity, w fade
     float color[4];
     uint32_t type;
-    uint32_t pad[3];
+    float seed; // stable per-particle random 0..1 (spins, blinks)
+    float age;  // seconds since spawn
+    uint32_t pad;
 };
 static_assert(sizeof(ParticleInstance) == 64, "particle instance layout");
 
@@ -72,8 +89,9 @@ struct DepthTarget
 
 struct ShaderSet
 {
-    ComPtr<ID3D11VertexShader> terrainVS, shadowVS, waterVS, particleVS, selectionVS, blitVS;
-    ComPtr<ID3D11PixelShader> terrainPS, terrainCutoutPS, shadowCutoutPS, waterPS, particlePS, selectionPS, blitPS;
+    ComPtr<ID3D11VertexShader> terrainVS, shadowVS, heightVS, waterVS, particleVS, selectionVS, blitVS, rainVS, splashVS;
+    ComPtr<ID3D11PixelShader> terrainPS, terrainCutoutPS, shadowCutoutPS, waterPS, particlePS, selectionPS, blitPS,
+        rainPS, splashPS;
     ComPtr<ID3D11InputLayout> chunkLayout, particleLayout;
 };
 
@@ -84,15 +102,15 @@ bool BuildShaderSet(ID3D11Device* device, ShaderSet& out)
     const std::string shadowSize = std::to_string(SHADOW_MAP_SIZE);
     const std::string slopeRange = std::to_string(WATER_NOISE_SLOPE_RANGE);
     auto tex = [](TextureId t) { return std::to_string(static_cast<int>(t)); };
-    const std::string texGlow = tex(TextureId::Glowstone), texIce = tex(TextureId::Ice),
-                      texGrass = tex(TextureId::TallGrass), texRed = tex(TextureId::FlowerRed),
-                      texYellow = tex(TextureId::FlowerYellow);
+    const std::string texGlow = tex(TextureId::Glowstone), texIce = tex(TextureId::Ice), texSnow = tex(TextureId::Snow),
+                      texSand = tex(TextureId::Sand), texGlowMushroom = tex(TextureId::GlowMushroom);
 
     std::vector<D3D_SHADER_MACRO> base = {
-        {"SHADOW_MAP_SIZE", shadowSize.c_str()},  {"WATER_NOISE_SLOPE_RANGE", slopeRange.c_str()},
-        {"TEX_GLOWSTONE", texGlow.c_str()},       {"TEX_ICE", texIce.c_str()},
-        {"TEX_TALL_GRASS", texGrass.c_str()},     {"TEX_FLOWER_RED", texRed.c_str()},
-        {"TEX_FLOWER_YELLOW", texYellow.c_str()}, {nullptr, nullptr}};
+        {"SHADOW_MAP_SIZE", shadowSize.c_str()}, {"WATER_NOISE_SLOPE_RANGE", slopeRange.c_str()},
+        {"TEX_GLOWSTONE", texGlow.c_str()},      {"TEX_ICE", texIce.c_str()},
+        {"TEX_SNOW", texSnow.c_str()},           {"TEX_SAND", texSand.c_str()},
+        {"TEX_GLOWMUSHROOM", texGlowMushroom.c_str()},
+        {nullptr, nullptr}};
     std::vector<D3D_SHADER_MACRO> cutout = base;
     cutout.insert(cutout.end() - 1, D3D_SHADER_MACRO{"CUTOUT", "1"});
     const D3D_SHADER_MACRO* d = base.data();
@@ -104,6 +122,11 @@ bool BuildShaderSet(ID3D11Device* device, ShaderSet& out)
     ok = CreatePixelShader(device, L"terrain.hlsl", "PSMain", out.terrainCutoutPS.GetAddressOf(), cutout.data()) && ok;
     ok = CreateVertexShader(device, L"shadow.hlsl", "VSMain", out.shadowVS.GetAddressOf(), nullptr, d) && ok;
     ok = CreatePixelShader(device, L"shadow.hlsl", "PSCutout", out.shadowCutoutPS.GetAddressOf(), d) && ok;
+    ok = CreateVertexShader(device, L"shadow.hlsl", "VSHeight", out.heightVS.GetAddressOf(), nullptr, d) && ok;
+    ok = CreateVertexShader(device, L"rain.hlsl", "VSRain", out.rainVS.GetAddressOf(), nullptr, d) && ok;
+    ok = CreatePixelShader(device, L"rain.hlsl", "PSRain", out.rainPS.GetAddressOf(), d) && ok;
+    ok = CreateVertexShader(device, L"rain.hlsl", "VSSplash", out.splashVS.GetAddressOf(), nullptr, d) && ok;
+    ok = CreatePixelShader(device, L"rain.hlsl", "PSSplash", out.splashPS.GetAddressOf(), d) && ok;
     ok = CreateVertexShader(device, L"water.hlsl", "VSMain", out.waterVS.GetAddressOf(), nullptr, d) && ok;
     ok = CreatePixelShader(device, L"water.hlsl", "PSMain", out.waterPS.GetAddressOf(), d) && ok;
     ok = CreateVertexShader(device, L"particles.hlsl", "VSMain", out.particleVS.GetAddressOf(), particleCode.GetAddressOf(), d) && ok;
@@ -129,8 +152,9 @@ bool BuildShaderSet(ID3D11Device* device, ShaderSet& out)
         {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_INSTANCE_DATA, 1},
         {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_INSTANCE_DATA, 1},
         {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 32, D3D11_INPUT_PER_INSTANCE_DATA, 1},
-        {"TEXCOORD", 1, DXGI_FORMAT_R32_UINT, 0, 48, D3D11_INPUT_PER_INSTANCE_DATA, 1}};
-    if (FAILED(device->CreateInputLayout(particleElems, 4, particleCode->GetBufferPointer(),
+        {"TEXCOORD", 1, DXGI_FORMAT_R32_UINT, 0, 48, D3D11_INPUT_PER_INSTANCE_DATA, 1},
+        {"TEXCOORD", 2, DXGI_FORMAT_R32G32_FLOAT, 0, 52, D3D11_INPUT_PER_INSTANCE_DATA, 1}};
+    if (FAILED(device->CreateInputLayout(particleElems, 5, particleCode->GetBufferPointer(),
                                          particleCode->GetBufferSize(), out.particleLayout.GetAddressOf())))
     {
         LogError("Failed to create the particle input layout");
@@ -160,6 +184,26 @@ static_assert(sizeof(FALLBACK_COLORS) / sizeof(FALLBACK_COLORS[0]) == static_cas
               "one fallback colour per texture layer");
 
 float SmoothStepF(float e0, float e1, float x) { return SmoothStep(e0, e1, x); }
+
+uint32_t FloatBits(float f)
+{
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+// Stable random 0..1 per particle from values fixed at spawn (lifetime and colour are randomised there), so
+// shader-side spins and blinks don't jump from frame to frame as the particle moves.
+float ParticleSeed(const Particle& p)
+{
+    uint32_t h = FloatBits(p.maxLife) * 0x9E3779B1u ^ FloatBits(p.color[0]) * 0x85EBCA77u ^
+                 FloatBits(p.color[1]) * 0xC2B2AE3Du ^ FloatBits(p.color[3]) * 0x27D4EB2Fu ^
+                 static_cast<uint32_t>(p.type) * 0x165667B1u;
+    h ^= h >> 15;
+    h *= 0x2C1B3C6Du;
+    h ^= h >> 12;
+    return static_cast<float>(h >> 8) * (1.0f / 16777216.0f);
+}
 } // namespace
 
 struct Renderer::Impl
@@ -190,6 +234,14 @@ struct Renderer::Impl
     ComPtr<ID3D11ShaderResourceView> shadowSRV;
     bool shadowsEnabled = false;
     bool shadowMapsCleared = false;
+
+    // ---- Top-down height maps (rain occluders t6, water surfaces t7) ----
+    DepthTarget occluderMap, waterMap;
+    int heightOriginX = 0, heightOriginZ = 0;
+    bool heightValid = false;
+    bool heightDirty = true;     // chunk meshes changed since the last build
+    int heightFramesSinceBuild = 0;
+    std::vector<const GpuChunk*> heightChunks;
 
     // ---- Resources ----
     ComPtr<ID3D11ShaderResourceView> blockTextures;
@@ -350,12 +402,13 @@ struct Renderer::Impl
         return SUCCEEDED(device->CreateShaderResourceView(t.tex.Get(), nullptr, t.srv.GetAddressOf()));
     }
 
-    bool CreateDepthTarget(DepthTarget& t, bool depthStencil)
+    // size 0 = the window size
+    bool CreateDepthTarget(DepthTarget& t, bool depthStencil, int size = 0)
     {
         t.Reset();
         D3D11_TEXTURE2D_DESC desc{};
-        desc.Width = static_cast<UINT>(width);
-        desc.Height = static_cast<UINT>(height);
+        desc.Width = static_cast<UINT>(size > 0 ? size : width);
+        desc.Height = static_cast<UINT>(size > 0 ? size : height);
         desc.MipLevels = 1;
         desc.ArraySize = 1;
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -583,6 +636,13 @@ struct Renderer::Impl
         Vec3 ambient = Lerp(Vec3(0.035f, 0.05f, 0.095f), Vec3(0.80f, 0.89f, 1.06f), dayFactor);
         const float sunset = (1.0f - SmoothStepF(0.0f, 0.35f, std::fabs(elev))) * dayFactor;
         ambient = ambient * Lerp(Vec3(1.0f, 1.0f, 1.0f), Vec3(1.12f, 0.86f, 0.74f), sunset * 0.6f);
+        // Overcast: a grey cloud deck instead of blue sky fills the shade, and less of it. Dimmed only to
+        // ~55% so storms read as dark and moody while the world stays visible (the sun is already cut to 20%).
+        const float overcast = SmoothStepF(0.4f, 1.0f, Clamp(f.cloudCover, 0.0f, 1.0f));
+        const float ambLuma = 0.2126f * ambient.x + 0.7152f * ambient.y + 0.0722f * ambient.z;
+        ambient = Lerp(ambient, Vec3(0.94f, 0.98f, 1.04f) * ambLuma, overcast * 0.8f) * (1.0f - 0.45f * overcast);
+        // Lightning: a cold blue-white flash lighting everything open to the sky (ambient is sky light).
+        ambient = ambient + Vec3(0.62f, 0.70f, 0.95f) * (1.8f * Clamp(f.lightning, 0.0f, 1.0f));
 
         fc.sunDir = XMFLOAT4(sunDir.x, sunDir.y, sunDir.z, elev);
         fc.sunColor = XMFLOAT4(sunColor.x, sunColor.y, sunColor.z, sunIntensity * 2.7f * cloudAtten);
@@ -661,6 +721,57 @@ struct Renderer::Impl
     // ------------------------------------------------------------------------------------------
     // Passes
     // ------------------------------------------------------------------------------------------
+
+    // Top-down depth of the chunk meshes around the camera: highest opaque/cutout surface per column
+    // (where rain stops) and highest water surface (caustics / shores at any water level). Cheap, but only
+    // redone when the camera crosses a snap line or (at most every 4th frame) when chunk meshes changed.
+    void RenderHeightMaps(const Vec3& eye)
+    {
+        const int ox = FloorDiv(FloorToInt(eye.x), HEIGHT_MAP_SNAP) * HEIGHT_MAP_SNAP - HEIGHT_MAP_SIZE / 2;
+        const int oz = FloorDiv(FloorToInt(eye.z), HEIGHT_MAP_SNAP) * HEIGHT_MAP_SNAP - HEIGHT_MAP_SIZE / 2;
+        ++heightFramesSinceBuild;
+        const bool moved = ox != heightOriginX || oz != heightOriginZ;
+        if (heightValid && !moved && !(heightDirty && heightFramesSinceBuild >= 4)) return;
+        heightOriginX = ox;
+        heightOriginZ = oz;
+        heightDirty = false;
+        heightFramesSinceBuild = 0;
+        heightValid = true;
+
+        // x -> u, z -> v (row 0 at z = oz), y -> depth (TOP - y) / RANGE; row-vector convention.
+        const float s = static_cast<float>(HEIGHT_MAP_SIZE);
+        pass.heightViewProj = XMFLOAT4X4(2.0f / s, 0.0f, 0.0f, 0.0f,                     //
+                                         0.0f, 0.0f, -1.0f / HEIGHT_MAP_RANGE, 0.0f,     //
+                                         0.0f, -2.0f / s, 0.0f, 0.0f,                    //
+                                         -2.0f * static_cast<float>(ox) / s - 1.0f,      //
+                                         1.0f + 2.0f * static_cast<float>(oz) / s,       //
+                                         HEIGHT_MAP_TOP / HEIGHT_MAP_RANGE, 1.0f);
+        pass.heightMap = XMFLOAT4(static_cast<float>(ox), static_cast<float>(oz), 1.0f / s, s);
+        pass.heightMapY = XMFLOAT4(HEIGHT_MAP_TOP, HEIGHT_MAP_RANGE, 0.0f, 0.0f);
+        UpdatePassConstants();
+
+        UnbindShaderResources();
+        chunks.GatherArea(ox, oz, ox + HEIGHT_MAP_SIZE, oz + HEIGHT_MAP_SIZE, heightChunks);
+        SetViewport(s, s);
+        ctx->IASetInputLayout(shaders.chunkLayout.Get());
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(shaders.heightVS.Get(), nullptr, 0);
+        ctx->PSSetShader(nullptr, nullptr, 0);
+        ctx->RSSetState(rsNoCull.Get()); // the projection mirrors the winding; side faces are edge-on anyway
+        ctx->OMSetDepthStencilState(dsWrite.Get(), 0);
+        ctx->OMSetBlendState(bsOpaque.Get(), nullptr, 0xffffffff);
+
+        ctx->OMSetRenderTargets(0, nullptr, occluderMap.dsv.Get());
+        ctx->ClearDepthStencilView(occluderMap.dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        ChunkRenderer::Draw(ctx.Get(), heightChunks, BUCKET_OPAQUE);
+        ChunkRenderer::Draw(ctx.Get(), heightChunks, BUCKET_CUTOUT); // cross plants are edge-on: ignored
+
+        ctx->OMSetRenderTargets(0, nullptr, waterMap.dsv.Get());
+        ctx->ClearDepthStencilView(waterMap.dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        ChunkRenderer::Draw(ctx.Get(), heightChunks, BUCKET_WATER);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    }
+
     void RenderShadows()
     {
         UnbindShaderResources();
@@ -724,8 +835,9 @@ struct Renderer::Impl
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx->VSSetShader(shaders.terrainVS.Get(), nullptr, 0);
 
-        ID3D11ShaderResourceView* srvs[SRV_SLOTS] = {blockTextures.Get(), shadowSRV.Get(), nullptr, nullptr,
-                                                     waterNoise.Get(), nullptr};
+        ID3D11ShaderResourceView* srvs[SRV_SLOTS] = {blockTextures.Get(), shadowSRV.Get(),   nullptr,
+                                                     nullptr,             waterNoise.Get(),  nullptr,
+                                                     occluderMap.srv.Get(), waterMap.srv.Get()};
         ctx->PSSetShaderResources(0, SRV_SLOTS, srvs);
 
         ctx->RSSetState(rsSolid.Get());
@@ -763,11 +875,42 @@ struct Renderer::Impl
         ctx->OMSetRenderTargets(1, hdr.rtv.GetAddressOf(), depth.dsv.Get());
         ctx->OMSetDepthStencilState(dsRead.Get(), 0);
         ctx->OMSetBlendState(bsOpaque.Get(), nullptr, 0xffffffff); // refraction is composited in the shader
-        ID3D11ShaderResourceView* srvs[SRV_SLOTS] = {nullptr,         shadowSRV.Get(),  hdrCopy.srv.Get(),
-                                                     depthCopy.srv.Get(), waterNoise.Get(), foamMap.SRV()};
+        ID3D11ShaderResourceView* srvs[SRV_SLOTS] = {nullptr,             shadowSRV.Get(),  hdrCopy.srv.Get(),
+                                                     depthCopy.srv.Get(), waterNoise.Get(), foamMap.SRV(),
+                                                     occluderMap.srv.Get(), waterMap.srv.Get()};
         ctx->PSSetShaderResources(0, SRV_SLOTS, srvs);
         ctx->PSSetShader(shaders.waterPS.Get(), nullptr, 0);
         ChunkRenderer::Draw(ctx.Get(), visible, BUCKET_WATER);
+        UnbindShaderResources();
+    }
+
+    // Streaks and ground splashes (shaders/rain.hlsl), generated in the vertex shader from the instance id.
+    void RenderRain()
+    {
+        const float rain = fc.weather.x;
+        if (rain < 0.005f) return;
+        const UINT drops = static_cast<UINT>(RAIN_DROPS * rain);
+        const UINT splashes = static_cast<UINT>(RAIN_SPLASHES * rain);
+
+        SetViewport(static_cast<float>(width), static_cast<float>(height));
+        ctx->OMSetRenderTargets(1, hdr.rtv.GetAddressOf(), depth.dsvReadOnly.Get());
+        ctx->OMSetDepthStencilState(dsRead.Get(), 0);
+        ctx->OMSetBlendState(bsPremul.Get(), nullptr, 0xffffffff);
+        ctx->RSSetState(rsNoCull.Get());
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        ID3D11ShaderResourceView* maps[2] = {occluderMap.srv.Get(), waterMap.srv.Get()};
+        ctx->VSSetShaderResources(6, 2, maps);
+
+        ctx->VSSetShader(shaders.rainVS.Get(), nullptr, 0);
+        ctx->PSSetShader(shaders.rainPS.Get(), nullptr, 0);
+        ctx->DrawInstanced(4, drops, 0, 0);
+        if (splashes > 0)
+        {
+            ctx->VSSetShader(shaders.splashVS.Get(), nullptr, 0);
+            ctx->PSSetShader(shaders.splashPS.Get(), nullptr, 0);
+            ctx->DrawInstanced(4, splashes, 0, 0);
+        }
         UnbindShaderResources();
     }
 
@@ -805,7 +948,9 @@ struct Renderer::Impl
                                     {p.vel.x, p.vel.y, p.vel.z, fade},
                                     {p.color[0], p.color[1], p.color[2], p.color[3]},
                                     static_cast<uint32_t>(p.type),
-                                    {0, 0, 0}};
+                                    ParticleSeed(p),
+                                    std::max(p.maxLife - p.life, 0.0f),
+                                    0};
         }
         ctx->Unmap(particleVB.Get(), 0);
 
@@ -926,7 +1071,9 @@ bool Renderer::Init(HWND hwnd, int width, int height)
         LogInfo("Block texture array unavailable; using flat fallback colours");
         if (!m->CreateFallbackBlockTextures()) return false;
     }
-    if (!CreateWaterNoiseTexture(m->device.Get(), m->waterNoise.GetAddressOf()) || !m->foamMap.Init(m->device.Get()))
+    if (!CreateWaterNoiseTexture(m->device.Get(), m->waterNoise.GetAddressOf()) || !m->foamMap.Init(m->device.Get()) ||
+        !m->CreateDepthTarget(m->occluderMap, true, HEIGHT_MAP_SIZE) ||
+        !m->CreateDepthTarget(m->waterMap, true, HEIGHT_MAP_SIZE))
     {
         LogError("Failed to create the water textures");
         return false;
@@ -991,11 +1138,13 @@ void Renderer::UploadChunkMesh(const ChunkMesh& mesh)
 {
     if (!m->device) return;
     if (m->chunks.Upload(m->device.Get(), mesh)) m->impactsDirty = true;
+    m->heightDirty = true;
 }
 
 void Renderer::RemoveChunkMesh(const ChunkCoord& coord)
 {
     if (m->chunks.Remove(coord)) m->impactsDirty = true;
+    m->heightDirty = true;
 }
 
 void Renderer::RenderFrame(const FrameParams& frame, const std::vector<Particle>& particles)
@@ -1011,6 +1160,7 @@ void Renderer::RenderFrame(const FrameParams& frame, const std::vector<Particle>
     r.UpdatePassConstants();
     r.BindFrameResources();
 
+    r.RenderHeightMaps(frame.eye);
     r.RenderShadows();
     r.pass.passInfo[0] = 0;
     r.UpdatePassConstants();
@@ -1019,6 +1169,7 @@ void Renderer::RenderFrame(const FrameParams& frame, const std::vector<Particle>
     r.RenderSkyAndClear();
     r.RenderTerrain();
     r.RenderWater();
+    r.RenderRain();
     r.RenderParticles(particles);
     r.RenderSelection();
     r.Composite();

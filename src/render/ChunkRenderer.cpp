@@ -210,6 +210,21 @@ void ChunkRenderer::GatherShadowCasters(FXMMATRIX shadowViewProj, std::vector<co
     }
 }
 
+void ChunkRenderer::GatherArea(int minX, int minZ, int maxX, int maxZ, std::vector<const GpuChunk*>& out) const
+{
+    out.clear();
+    const int cx0 = FloorDiv(minX, CHUNK_SIZE_X), cx1 = FloorDiv(maxX - 1, CHUNK_SIZE_X);
+    const int cz0 = FloorDiv(minZ, CHUNK_SIZE_Z), cz1 = FloorDiv(maxZ - 1, CHUNK_SIZE_Z);
+    for (int cz = cz0; cz <= cz1; ++cz)
+    {
+        for (int cx = cx0; cx <= cx1; ++cx)
+        {
+            auto it = m_chunks.find({cx, cz});
+            if (it != m_chunks.end()) out.push_back(&it->second);
+        }
+    }
+}
+
 void ChunkRenderer::GatherImpacts(int minX, int minZ, int maxX, int maxZ, std::vector<WaterImpact>& out) const
 {
     const int cx0 = FloorDiv(minX, CHUNK_SIZE_X), cx1 = FloorDiv(maxX - 1, CHUNK_SIZE_X);
