@@ -29,6 +29,12 @@ public:
 
     // Breaks one block as if mined with the held tool (drops, particles, sound, event). Other systems may use it.
     void BreakBlock(GameContext& ctx, int x, int y, int z, bool effects = true);
+    // Plays a held-item swing animation only (no mining impact). For other systems' tools (rod, net, shovel).
+    void PlaySwing(Cozy::SwingKind kind, float duration)
+    {
+        StartSwing(kind, duration);
+        m_impactDone = true;
+    }
 
 private:
     struct Cell
