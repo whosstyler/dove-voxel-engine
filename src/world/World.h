@@ -35,6 +35,8 @@ public:
 
     // Highest y whose block is not Air (solid, plant or water) in the column; -1 if not loaded.
     int GetSurfaceHeight(int x, int z) const;
+    // Display name of the biome at column (x, z), e.g. "Forest" (computed from the generator; any column).
+    const char* GetBiomeName(int x, int z) const;
 
     // Finished meshes, ready for Renderer::UploadChunkMesh. Moves them out.
     void TakeReadyMeshes(std::vector<std::unique_ptr<ChunkMesh>>& out);

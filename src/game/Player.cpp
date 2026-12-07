@@ -302,6 +302,7 @@ void Player::SetPose(const Vec3& feet, float yaw, float pitch, bool flying)
 }
 
 BlockId Player::HeldBlock() const { return g_hotbar[m_slot]; }
+BlockId Player::HotbarBlock(int slot) const { return g_hotbar[(slot % 9 + 9) % 9]; }
 
 Vec3 Player::EyePosition() const
 {

@@ -521,6 +521,8 @@ int World::GetSurfaceHeight(int x, int z) const
     return -1;
 }
 
+const char* World::GetBiomeName(int x, int z) const { return BiomeName(m->gen.SampleColumn(x, z).biome); }
+
 void World::TakeReadyMeshes(std::vector<std::unique_ptr<ChunkMesh>>& out)
 {
     for (auto& mesh : m->readyMeshes) out.push_back(std::move(mesh));

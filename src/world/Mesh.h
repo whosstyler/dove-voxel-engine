@@ -25,8 +25,13 @@ constexpr uint32_t VFLAG_WAVING_PLANT = 2;  // set only on the TOP vertices of p
 constexpr uint32_t VFLAG_WATER = 4;         // water surface / side
 constexpr uint32_t VFLAG_FALLING = 8;       // water: part of a falling column (waterfall)
 
+// Extra packed bits, OR them into the PackVertex result:
+constexpr uint32_t VBIT_PLANT = 1u << 25;   // cross-plant geometry (two-sided foliage lighting / translucency)
+constexpr uint32_t VBIT_FOLIAGE = 1u << 26; // grass tops, leaves, plants: receive natural colour variation
+
 // packed bits:  0-2 normal index (Face order) | 3-4 ambient occlusion 0..3 (3 = fully lit)
 //               5-12 texture layer (TextureId)  | 13-16 flags | 17-20 sky light 0..15 | 21-24 block light 0..15
+//               25 VBIT_PLANT | 26 VBIT_FOLIAGE | 27-31 reserved
 inline constexpr uint32_t PackVertex(uint32_t face, uint32_t ao, uint32_t texLayer, uint32_t flags, uint32_t skyLight,
                                      uint32_t blockLight)
 {

@@ -7,7 +7,10 @@ enum class ParticleType : uint8_t
 {
     Mist = 0,    // large, soft, slowly expanding round puff (waterfall spray / mist)
     Droplet = 1, // small bright water droplet / splash, drawn slightly stretched along velocity
-    Debris = 2   // small opaque-ish square (block breaking), tinted by color
+    Debris = 2,  // small opaque-ish square (block breaking), tinted by color
+    Firefly = 3, // tiny emissive glowing point (night): colour is unlit emission, gets a soft bloom halo
+    Leaf = 4,    // small falling leaf: lit, tumbling (renderer spins it using pos/life as a hash), tinted by color
+    Pollen = 5   // tiny sunlit dust/pollen mote, faint, catches forward-scattered sunlight
 };
 
 // Drawn by the Renderer as camera-facing billboards in the transparent pass, lit by sun + ambient.

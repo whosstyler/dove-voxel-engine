@@ -44,6 +44,7 @@ public:
     int TargetY() const { return m_target[1]; }
     int TargetZ() const { return m_target[2]; }
     BlockId HeldBlock() const;
+    BlockId HotbarBlock(int slot) const; // slot 0..8
     int HotbarSlot() const { return m_slot; }
 
 private:

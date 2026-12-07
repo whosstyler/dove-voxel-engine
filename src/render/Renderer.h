@@ -6,6 +6,7 @@
 
 #include "core/MathTypes.h"
 #include "game/Particle.h"
+#include "render/Hud.h"
 #include "world/Chunk.h"
 
 struct ChunkMesh;
@@ -22,6 +23,12 @@ struct FrameParams
     bool hasSelection = false;
     int selection[3] = {};
     int renderDistanceChunks = 12;
+    // Weather (see game/Weather.h); mirrored into FrameConstants::weather.
+    float rain = 0.0f;        // 0..1 rain intensity
+    float wetness = 0.0f;     // 0..1 surface wetness (lags rain)
+    float cloudCover = 0.35f; // 0..1
+    float lightning = 0.0f;   // 0..1 flash
+    HudData hud;              // drawn after post-processing when hud.visible
 };
 
 // DirectX 11 renderer. Pipeline per frame:

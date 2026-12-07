@@ -212,7 +212,9 @@ struct Renderer::Impl
 
     SkyRenderer sky;
     PostProcess post;
+    HudRenderer hud;
     bool postReady = false;
+    bool hudReady = false;
     bool internalTonemap = false; // VOXEL_NO_POST or PostProcess init failure
 
     FrameConstants fc{};
@@ -597,6 +599,8 @@ struct Renderer::Impl
         const float windStrength = 0.6f + 0.25f * std::sin(f.time * 0.21f) + 0.15f * std::sin(f.time * 0.57f + 1.3f);
         fc.wind = XMFLOAT4(std::cos(windAngle), std::sin(windAngle), windStrength,
                            static_cast<float>(SEA_LEVEL) + WaterSurfaceHeight(0));
+        fc.weather = XMFLOAT4(Clamp(f.rain, 0.0f, 1.0f), Clamp(f.wetness, 0.0f, 1.0f), Clamp(f.cloudCover, 0.0f, 1.0f),
+                              Clamp(f.lightning, 0.0f, 1.0f));
 
         D3D11_MAPPED_SUBRESOURCE mapped;
         if (SUCCEEDED(ctx->Map(frameCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
@@ -833,7 +837,8 @@ struct Renderer::Impl
         UnbindShaderResources();
         if (!internalTonemap)
         {
-            post.Apply(ctx.Get(), hdr.srv.Get(), depth.srv.Get(), backBufferRTV.Get());
+            post.Apply(ctx.Get(), hdr.srv.Get(), depth.srv.Get(), backBufferRTV.Get(),
+                       shadowsEnabled ? shadowSRV.Get() : nullptr);
             BindFrameResources();
             return;
         }
@@ -921,6 +926,8 @@ bool Renderer::Init(HWND hwnd, int width, int height)
     m->internalTonemap = !m->postReady || std::getenv("VOXEL_NO_POST") != nullptr;
     if (!m->postReady) LogError("PostProcess failed to initialise; using the internal tonemap");
     else if (m->internalTonemap) LogInfo("VOXEL_NO_POST set: using the internal tonemap");
+    m->hudReady = m->hud.Init(m->device.Get(), m->blockTextures.Get());
+    if (!m->hudReady) LogError("HUD failed to initialise; no HUD will be drawn");
 
     LogInfo("Renderer ready: %dx%d, %d shadow cascades of %d^2", m->width, m->height, SHADOW_CASCADES, SHADOW_MAP_SIZE);
     return true;
@@ -933,6 +940,7 @@ void Renderer::Shutdown()
     m->ctx->Flush();
     m->sky.Shutdown();
     m->post.Shutdown();
+    m->hud.Shutdown();
     m->chunks.Clear();
     m = std::make_unique<Impl>();
 }
@@ -1003,6 +1011,11 @@ void Renderer::RenderFrame(const FrameParams& frame, const std::vector<Particle>
     r.RenderParticles(particles);
     r.RenderSelection();
     r.Composite();
+    if (r.hudReady && frame.hud.visible)
+    {
+        r.hud.Render(r.ctx.Get(), r.backBufferRTV.Get(), r.width, r.height, frame.hud);
+        r.BindFrameResources();
+    }
 
     if (!r.screenshotPath.empty())
     {
@@ -1049,6 +1062,7 @@ bool Renderer::ReloadShaders()
     else LogError("Renderer shader reload failed; keeping the previous shaders");
     ok = m->sky.ReloadShaders(m->device.Get()) && ok;
     if (m->postReady) ok = m->post.ReloadShaders(m->device.Get()) && ok;
+    if (m->hudReady) ok = m->hud.ReloadShaders(m->device.Get()) && ok;
     if (ok) LogInfo("Shaders reloaded");
     return ok;
 }

@@ -8,9 +8,11 @@
 #include <string>
 #include <vector>
 
+#include "audio/Audio.h"
 #include "core/Log.h"
 #include "game/Particles.h"
 #include "game/Player.h"
+#include "game/Weather.h"
 #include "render/Renderer.h"
 #include "world/Mesh.h"
 #include "world/World.h"
@@ -30,6 +32,9 @@ struct Options
     bool freezeTime = false;
     int width = 1600, height = 900;
     bool vsync = true;
+    int weather = -1; // -1 = automatic start (clear), else WeatherKind set instantly
+    bool noHud = false;
+    bool mute = false;
 };
 
 struct WindowState
@@ -209,7 +214,8 @@ void PumpMessages()
 void PrintUsage()
 {
     LogInfo("Usage: VoxelEngine [--seed N] [--rd chunks] [--time 0..1] [--freeze-time] [--size W H] [--novsync]\n"
-            "                   [--cam X Y Z yawDeg pitchDeg] [--frames N] [--screenshot out.png]");
+            "                   [--cam X Y Z yawDeg pitchDeg] [--frames N] [--screenshot out.png]\n"
+            "                   [--weather clear|rain|storm] [--nohud] [--mute]");
 }
 
 bool ParseArgs(int argc, char** argv, Options& o)
@@ -224,6 +230,20 @@ bool ParseArgs(int argc, char** argv, Options& o)
         else if (a == "--time" && need(1)) o.timeOfDay = static_cast<float>(std::atof(argv[++i]));
         else if (a == "--freeze-time") o.freezeTime = true;
         else if (a == "--novsync") o.vsync = false;
+        else if (a == "--nohud") o.noHud = true;
+        else if (a == "--mute") o.mute = true;
+        else if (a == "--weather" && need(1))
+        {
+            std::string w = argv[++i];
+            if (w == "clear") o.weather = static_cast<int>(WeatherKind::Clear);
+            else if (w == "rain") o.weather = static_cast<int>(WeatherKind::Rain);
+            else if (w == "storm") o.weather = static_cast<int>(WeatherKind::Storm);
+            else
+            {
+                PrintUsage();
+                return false;
+            }
+        }
         else if (a == "--size" && need(2))
         {
             o.width = std::atoi(argv[++i]);
@@ -329,6 +349,15 @@ int main(int argc, char** argv)
     else
         player.Spawn(world, spawnX, spawnZ);
 
+    Weather weather(opt.seed);
+    if (opt.weather >= 0) weather.Set(static_cast<WeatherKind>(opt.weather), true);
+    AudioSystem audio;
+    if (!audio.Init()) LogInfo("Audio unavailable; running silently");
+    audio.SetMuted(opt.mute);
+    bool hudVisible = !opt.noHud;
+    bool hudDebug = false;
+    float fpsSmoothed = 60.0f, frameMsSmoothed = 16.7f;
+
     float timeOfDay = opt.timeOfDay;
     double last = Now();
     double start = last;
@@ -392,6 +421,14 @@ int main(int argc, char** argv)
         if (input.keyPressed[VK_PRIOR]) world.SetRenderDistance(world.RenderDistance() + 2);
         if (input.keyPressed[VK_NEXT]) world.SetRenderDistance(std::max(2, world.RenderDistance() - 2));
         if (input.keyPressed['P']) opt.freezeTime = !opt.freezeTime;
+        if (input.keyPressed['R'])
+        {
+            weather.Cycle();
+            LogInfo("Weather: %s", weather.Name());
+        }
+        if (input.keyPressed[VK_F1]) hudVisible = !hudVisible;
+        if (input.keyPressed[VK_F3]) hudDebug = !hudDebug;
+        if (input.keyPressed['M']) audio.SetMuted(!audio.IsMuted());
 
         if (!opt.freezeTime) timeOfDay += dt / 1200.0f; // 20 minute day
         if (input.keyDown['T']) timeOfDay += dt * 0.05f; // fast-forward
@@ -402,6 +439,22 @@ int main(int argc, char** argv)
         Vec3 eye = player.EyePosition();
         PumpWorld(world, renderer, eye, dt);
         particles.Update(world, eye, dt);
+        weather.Update(dt);
+        const bool underwater = player.IsEyeUnderwater(world);
+
+        AudioFrame af;
+        af.timeOfDay = timeOfDay;
+        af.rain = weather.Rain();
+        af.lightning = weather.Lightning();
+        af.underwater = underwater;
+        audio.Update(world, player, particles, af, dt);
+
+        if (dt > 0.0f)
+        {
+            const float k = std::min(1.0f, dt * 2.0f);
+            frameMsSmoothed += (dt * 1000.0f - frameMsSmoothed) * k;
+            fpsSmoothed = 1000.0f / std::max(frameMsSmoothed, 0.01f);
+        }
 
         // ---- Render ----
         FrameParams fp;
@@ -411,12 +464,37 @@ int main(int argc, char** argv)
         fp.fovY = player.FovY();
         fp.time = static_cast<float>(now - start);
         fp.timeOfDay = timeOfDay;
-        fp.underwater = player.IsEyeUnderwater(world);
+        fp.underwater = underwater;
         fp.hasSelection = player.HasTarget();
         fp.selection[0] = player.TargetX();
         fp.selection[1] = player.TargetY();
         fp.selection[2] = player.TargetZ();
         fp.renderDistanceChunks = world.RenderDistance();
+        fp.rain = weather.Rain();
+        fp.wetness = weather.Wetness();
+        fp.cloudCover = weather.CloudCover();
+        fp.lightning = weather.Lightning();
+
+        HudData& hud = fp.hud;
+        hud.visible = hudVisible;
+        for (int s = 0; s < 9; ++s) hud.hotbar[s] = player.HotbarBlock(s);
+        hud.hotbarSlot = player.HotbarSlot();
+        hud.showDebug = hudDebug;
+        hud.fps = fpsSmoothed;
+        hud.frameMs = frameMsSmoothed;
+        hud.position = player.Position();
+        hud.yaw = player.Yaw();
+        hud.pitch = player.Pitch();
+        hud.timeOfDay = timeOfDay;
+        hud.biome = hudDebug ? world.GetBiomeName(FloorToInt(eye.x), FloorToInt(eye.z)) : "";
+        hud.weather = weather.Name();
+        hud.renderDistance = world.RenderDistance();
+        hud.pendingWork = world.PendingWork();
+        hud.particleCount = static_cast<int>(particles.GetParticles().size());
+        hud.flying = player.IsFlying();
+        hud.underwater = underwater;
+        hud.seed = opt.seed;
+        hud.time = fp.time;
 
         // Automated runs (--frames): count frames only once the visible world finished loading.
         if (opt.maxFrames >= 0)
@@ -454,6 +532,7 @@ int main(int argc, char** argv)
     }
 
     SetMouseCaptured(false);
+    audio.Shutdown();
     renderer.Shutdown();
     return 0;
 }

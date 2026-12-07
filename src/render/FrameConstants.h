@@ -26,5 +26,7 @@ struct alignas(16) FrameConstants
     DirectX::XMFLOAT4 timeParams;          // x = time of day 0..1, y = day factor 0..1, z = near plane, w = far plane
     DirectX::XMFLOAT4 selection;           // xyz = selected block, w = 1 if valid
     DirectX::XMFLOAT4 wind;                // xy = wind direction (XZ), z = strength, w = water level (SEA_LEVEL + 0.889)
+    DirectX::XMFLOAT4 weather;             // x = rain 0..1, y = surface wetness 0..1 (lags rain), z = cloud cover 0..1,
+                                           // w = lightning flash 0..1 (spikes to 1, decays over ~0.3 s)
 };
 static_assert(sizeof(FrameConstants) % 16 == 0, "cbuffer size must be a multiple of 16");

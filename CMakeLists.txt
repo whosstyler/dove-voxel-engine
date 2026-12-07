@@ -24,7 +24,7 @@ target_include_directories(VoxelEngine PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_definitions(VoxelEngine PRIVATE
     UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS
     "VOXEL_SHADER_DIR=\"${CMAKE_SOURCE_DIR}/shaders\"")
-target_link_libraries(VoxelEngine PRIVATE d3d11 dxgi d3dcompiler dxguid windowscodecs ole32 user32 gdi32)
+target_link_libraries(VoxelEngine PRIVATE d3d11 dxgi d3dcompiler dxguid windowscodecs ole32 user32 gdi32 xaudio2)
 
 if(MSVC)
     target_compile_options(VoxelEngine PRIVATE /W3 /MP /utf-8 /permissive- /Zc:__cplusplus)

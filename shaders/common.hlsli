@@ -24,6 +24,7 @@ cbuffer FrameCB : register(b0)
     float4 gTimeParams;    // x time of day, y day factor, z near, w far
     float4 gSelection;     // xyz block, w valid
     float4 gWind;          // xy dir, z strength, w water level
+    float4 gWeather;       // x rain 0..1, y wetness 0..1, z cloud cover 0..1, w lightning flash 0..1
 };
 
 // Bound once per frame by the Renderer for VS, PS and CS.
@@ -43,6 +44,9 @@ static const float3 FACE_NORMALS[6] = {
 #define VFLAG_WAVING_PLANT 2
 #define VFLAG_WATER 4
 #define VFLAG_FALLING 8
+// Extra packed bits (see src/world/Mesh.h)
+#define VBIT_PLANT (1u << 25)   // cross-plant geometry: two-sided foliage lighting / translucency
+#define VBIT_FOLIAGE (1u << 26) // grass tops, leaves, plants: receive natural colour variation
 
 uint VtxFace(uint p) { return p & 7u; }
 float VtxAO(uint p) { return float((p >> 3) & 3u) / 3.0; } // 0 = fully occluded corner, 1 = open

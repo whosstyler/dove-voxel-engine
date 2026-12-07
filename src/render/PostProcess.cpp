@@ -275,7 +275,7 @@ bool PostProcess::ReloadShaders(ID3D11Device* device)
 }
 
 void PostProcess::Apply(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* hdrScene, ID3D11ShaderResourceView* depth,
-                        ID3D11RenderTargetView* backBuffer)
+                        ID3D11RenderTargetView* backBuffer, ID3D11ShaderResourceView* /*shadowMaps*/)
 {
     Impl& s = *m;
     if (!s.ready || !s.vs || !hdrScene || !depth || !backBuffer) return;
