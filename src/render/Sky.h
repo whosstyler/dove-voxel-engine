@@ -20,7 +20,8 @@ public:
     ~SkyRenderer();
     bool Init(ID3D11Device* device);
     bool ReloadShaders(ID3D11Device* device);
-    void Render(ID3D11DeviceContext* ctx);
+    // drawClouds = false skips the volumetric cloud march (enclosed dimensions have no sky).
+    void Render(ID3D11DeviceContext* ctx, bool drawClouds = true);
     void Shutdown();
 
 private:

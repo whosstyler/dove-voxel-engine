@@ -9,10 +9,13 @@
 
 Texture2DArray gBlockTextures : register(t0);
 
+// Seasons (gEnv.y) recolour the green of foliage: fresh spring with blossoms, deep summer, autumn leaves turning
+// orange / red / gold and grass drying to straw, a grey-green winter. Snow cover (gEnv.z) settles wherever the
+// rain could reach, with sparkles. Point lights (common.hlsli) add to every surface. Self-lit layers come from
+// IsEmissiveLayer (common.hlsli, list in Renderer.cpp BuildShaderSet). In the underground dimensions the
+// layer's ambient (gDimAmbient) replaces the sky light and block light leads.
+
 // Texture layers with special shading (values injected by the Renderer from TextureId).
-#ifndef TEX_GLOWSTONE
-#define TEX_GLOWSTONE 31
-#endif
 #ifndef TEX_ICE
 #define TEX_ICE 12
 #endif
@@ -22,15 +25,9 @@ Texture2DArray gBlockTextures : register(t0);
 #ifndef TEX_SAND
 #define TEX_SAND 4
 #endif
-#ifndef TEX_GLOWMUSHROOM
-#define TEX_GLOWMUSHROOM 0xFFFF
+#ifndef TEX_SPRUCE_LEAVES
+#define TEX_SPRUCE_LEAVES 0xFFFF
 #endif
-
-// Self-lit texture layers (the only place to list them; add new glowing blocks here).
-bool IsEmissiveLayer(uint layer)
-{
-    return layer == TEX_GLOWSTONE || layer == TEX_GLOWMUSHROOM;
-}
 
 struct VSOut
 {
@@ -68,6 +65,67 @@ float3 FoliageTint(float3 wp)
     float dry = smoothstep(0.3, 0.7, n1);
     float3 tint = lerp(float3(0.84, 1.0, 0.95), float3(1.1, 1.04, 0.78), dry);
     return tint * lerp(0.84, 1.12, smoothstep(0.25, 0.75, n2)) * lerp(0.93, 1.06, n3);
+}
+
+float Hash31(float3 p) { return frac(sin(dot(p, float3(12.9898, 78.233, 37.719))) * 43758.5453); }
+
+// Seasonal colour of the green part of foliage. green = how green the texel is relative to its brightness, so
+// flowers, cherry blossom and maple leaves keep their own colours; leaves = leaf blocks (autumn turns them, grass
+// only dries); evergreen = spruce (keeps its needles). uv = texture coordinates (spring blossoms per texel).
+float3 SeasonalFoliage(float3 albedo, float3 wp, float green, bool leaves, bool evergreen, float2 uv, float3 faceN)
+{
+    float4 sw = SeasonWeights();
+    float luma = dot(albedo, float3(0.2126, 0.7152, 0.0722));
+    // spring: fresh, lighter yellow-green, a sprinkle of blossoms on leaf blocks and tiny flowers in the grass
+    float3 spring = albedo * float3(1.08, 1.12, 0.80) + float3(0.010, 0.016, 0.0);
+    [branch] if (sw.x > 0.01 && !evergreen)
+    {
+        float2 tex = floor(frac(uv) * 16.0); // 2x2-texel specks on the 32x32 textures
+        float h = Hash31(float3(tex, dot(floor(wp), float3(1.0, 57.0, 113.0)) + dot(faceN, float3(3.0, 5.0, 7.0))));
+        float rate = leaves ? 0.07 : 0.012;
+        if (h < rate)
+        {
+            float k = h / rate;
+            float3 petal = k < 0.55 ? float3(0.98, 0.62, 0.78) : (k < 0.85 ? float3(1.0, 0.96, 0.92) : float3(1.0, 0.86, 0.35));
+            spring = lerp(spring, petal * max(luma * 4.0, 0.55), 0.9);
+        }
+    }
+    // summer: deep and saturated
+    float3 summer = max(lerp(luma.xxx, albedo, 1.2), 0.0) * float3(0.97, 1.0, 0.94);
+    // autumn: leaves turn in patches (a tree-sized noise + per block); grass dries to straw
+    float patch = gWaterNoise.SampleLevel(gLinearWrap, wp.xz * (1.0 / 23.0) + 0.21, 0).b;
+    float blk = Hash31(floor(wp));
+    float3 warm = lerp(float3(1.0, 0.40, 0.07), float3(0.85, 0.12, 0.05), smoothstep(0.42, 0.62, patch));
+    warm = lerp(warm, float3(1.0, 0.70, 0.10), smoothstep(0.7, 0.95, blk) * 0.8);
+    float3 autumnLeaf = lerp(luma * 2.4 * warm, albedo * float3(1.05, 0.9, 0.6), smoothstep(0.78, 0.9, patch) * 0.6);
+    float3 autumnGrass = lerp(albedo, luma * 1.9 * float3(0.98, 0.80, 0.36), 0.6);
+    float3 autumn = evergreen ? albedo * float3(0.95, 0.92, 0.85) : (leaves ? autumnLeaf : autumnGrass);
+    // winter: grey-green, a little darker and cooler
+    float3 winter = lerp(luma.xxx, albedo, evergreen ? 0.7 : 0.35) * float3(0.86, 0.9, 0.96);
+    float3 c = spring * sw.x + summer * sw.y + autumn * sw.z + winter * sw.w;
+    return lerp(albedo, c, green);
+}
+
+// Ground snow coverage 0..1 (gEnv.z). exposure = how open the point is to falling snow (top-down occluder test),
+// topOpen = the top of this block is open (side faces grow a ragged fringe below their top edge).
+float SnowCoverage(float3 wp, float3 faceN, float exposure, bool topOpen, bool leaves, bool plant)
+{
+    float cover = gEnv.z;
+    float n = gWaterNoise.SampleLevel(gLinearWrap, wp.xz * 0.11 + wp.y * 0.07 + 0.3, 0).a;
+    float amt;
+    if (plant) amt = 0.45 * cover * smoothstep(0.3, 0.9, frac(wp.y)); // frosted tips
+    else if (faceN.y > 0.5) amt = saturate(cover * 1.6 - n * 0.6 * (1.0 - cover));
+    else if (faceN.y < -0.5) amt = 0.0;
+    else
+    {
+        float fy = wp.y - floor(wp.y - 1e-3);
+        float ragged = gWaterNoise.SampleLevel(gLinearWrap, float2(wp.x + wp.z, wp.y) * float2(0.9, 0.2), 0).a;
+        float edge = 1.0 - cover * (0.14 + 0.16 * ragged);
+        amt = topOpen ? smoothstep(edge - 0.02, edge + 0.02, fy) * saturate(cover * 2.0) : 0.0;
+        exposure = 1.0; // the fringe belongs to the open top, not to the column the face looks into
+    }
+    if (leaves) amt *= lerp(0.35, 1.0, n);
+    return saturate(amt * exposure);
 }
 
 // Rain beads on wet leaves: sparse droplets on a 7x7-per-block grid of the face, creeping down side faces at
@@ -120,6 +178,10 @@ float4 PSMain(VSOut i, bool frontFace : SV_IsFrontFace) : SV_Target
     float green = saturate((albedo.g - max(albedo.r, albedo.b)) * 8.0);
     float tintMask = ((i.bits & VBIT_FOLIAGE) != 0 && !plant) ? 1.0 : green; // flower petals keep their colour
     [branch] if (tintMask > 0.0) albedo *= lerp(1.0, FoliageTint(wp), tintMask);
+    // seasons recolour only what is green relative to its own brightness: blossoms and maple keep their colours
+    float seasonGreen = saturate((albedo.g - max(albedo.r, albedo.b)) / max(albedo.g, 1e-3) * 3.0);
+    [branch] if (seasonGreen > 0.0)
+        albedo = SeasonalFoliage(albedo, wp, seasonGreen, leaves, layer == TEX_SPRUCE_LEAVES, i.uvLayer.xy, faceN);
 
     // ---- Water nearby (height maps): caustics under any water surface, wet shorelines ----
     float2 probe = wp.xz + N.xz * 0.5; // side faces look into the column they face
@@ -142,11 +204,26 @@ float4 PSMain(VSOut i, bool frontFace : SV_IsFrontFace) : SV_Target
     float exposure = mapped ? saturate((wp.y - occ) * 3.0 + 1.0) : smoothstep(0.8, 0.97, sky);
     float rainWet = depthBelow > 0.0 ? 0.0 : gWeather.y * exposure;
 
+    // ---- Snow cover: settles where the snow can fall (same exposure as rain), side faces get a fringe ----
+    float snowAmt = 0.0;
+    [branch] if (gEnv.z > 0.001 && depthBelow <= 0.0 && !IsEmissiveLayer(layer))
+    {
+        bool topOpen = true;
+        int2 ownTexel;
+        if (abs(faceN.y) < 0.5 && HeightMapTexel(wp.xz - faceN.xz * 0.5, ownTexel))
+            topOpen = OccluderHeight(ownTexel) <= ceil(wp.y - 1e-3) + 0.01; // nothing on top of this block
+        snowAmt = SnowCoverage(wp, faceN, exposure, topOpen, leaves, plant);
+        float sn = gWaterNoise.SampleLevel(gLinearWrap, wp.xz * 0.6 + wp.y * 0.3, 0).a;
+        float3 snowCol = float3(0.86, 0.9, 0.96) * lerp(0.9, 1.04, sn);
+        albedo = lerp(albedo, snowCol, snowAmt);
+    }
+    rainWet *= 1.0 - gEnv2.x * 0.8; // falling snow does not soak the ground
+
     // Material response: snow stays powdery, sand soaks up water (darker, matte, drains without puddles),
     // near-white surfaces barely change, foliage darkens less.
     float white = smoothstep(0.5, 0.75, min(albedo.r, min(albedo.g, albedo.b)));
     float darkK = 1.0 - white, glossK = 1.0;
-    float puddleK = (N.y > 0.5 && !translucent) ? 1.0 - white : 0.0;
+    float puddleK = (N.y > 0.5 && !translucent) ? (1.0 - white) * (1.0 - gEnv2.x) : 0.0;
     if (layer == TEX_SAND)
     {
         darkK = 1.15;
@@ -170,6 +247,9 @@ float4 PSMain(VSOut i, bool frontFace : SV_IsFrontFace) : SV_Target
         darkK *= 0.7;
         glossK *= 0.6; // wet grass: satin sheen, the blades break up the reflection
     }
+    darkK *= 1.0 - snowAmt;
+    glossK *= 1.0 - snowAmt;
+    puddleK *= 1.0 - snowAmt;
     float dark = saturate(max(shoreWet, rainWet * 0.85) * darkK);
     float luma = dot(albedo, float3(0.2126, 0.7152, 0.0722));
     albedo = max(lerp(luma.xxx, albedo, 1.0 + 0.3 * dark), 0.0) * lerp(1.0, 0.55, dark);
@@ -238,15 +318,23 @@ float4 PSMain(VSOut i, bool frontFace : SV_IsFrontFace) : SV_Target
     float up = N.y * 0.5 + 0.5;
     float hemi = lerp(0.62, 1.0, up);
     float3 bounce = gSunColor.rgb * saturate(gSunDir.y) * 0.07 * float3(0.95, 0.82, 0.62) * (1.0 - up);
-    float3 ambient = (gAmbientColor.rgb * hemi + bounce) * skyF * aoF * ambientScale;
+    float3 ambient = (gAmbientColor.rgb * hemi + bounce) * AmbientSkyFactor(skyF) * aoF * ambientScale;
     ambient += float3(0.010, 0.011, 0.014) * aoF; // caves are never pitch black
 
-    // ---- Block light (torch-ish) ----
-    float3 torch = TORCH_COLOR * (pow(blockLight, 2.2) * 2.4) * lerp(0.55, 1.0, ao);
+    // ---- Block light (torch-ish; it leads in the enclosed dimensions) ----
+    float torchK = gDimAmbient.w > 0.5 ? 1.25 : 1.0;
+    float3 torch = TORCH_COLOR * (pow(blockLight, 2.2) * 2.4 * torchK) * lerp(0.55, 1.0, ao);
 
-    float3 color = albedo * (direct + ambient + torch);
+    // ---- Dynamic point lights (lanterns, fireflies, glowing creatures) ----
+    float3 points = 0.0;
+    [branch] if (gLightCount.x > 0u)
+        points = PointLightDiffuse(wp + N * 0.02, N, translucent ? 0.5 : 0.0) * lerp(0.6, 1.0, ao);
+
+    float3 color = albedo * (direct + ambient + torch + points);
     color += albedo * transmit * lerp(1.0, albedo * 3.0, 0.5); // filtered twice through the leaf: richer green
-    if (IsEmissiveLayer(layer)) color += albedo * 4.0;
+    // self-lit blocks breathe softly, each block on its own phase
+    if (IsEmissiveLayer(layer))
+        color += albedo * 4.0 * (0.9 + 0.1 * sin(t * 1.7 + Hash31(floor(wp - faceN * 0.01)) * 6.2832));
 
     // ---- Specular: ice, wet ground, puddles, a soft sheen on grass ----
     // wet grass and leaves stay satin (a blade is never a mirror); bare stone, dirt and wood get glossier
@@ -271,6 +359,9 @@ float4 PSMain(VSOut i, bool frontFace : SV_IsFrontFace) : SV_Target
         float3 spec = gSunColor.rgb * (D_GGX(ndh, rough * rough) * FresnelSchlick(ldh, 0.02) * saturate(dot(Nspec, L)) /
                                        max(4.0 * ldh * ldh, 0.1)) * sunVis;
         color += min(spec, 40.0) * specW;
+        // lantern glints on wet / glossy ground and ice (not the faint grass sheen: it would double the light loop)
+        [branch] if (gLightCount.x > 0u && specW > 0.25)
+            color += PointLightSpecular(wp, Nspec, V, max(rough * rough, 0.002)) * specW;
 
         // sky reflection: strong on ice, flat wet ground and puddles (mirror-like), weak on wet walls
         float3 R = reflect(-V, Nspec);
@@ -280,6 +371,22 @@ float4 PSMain(VSOut i, bool frontFace : SV_IsFrontFace) : SV_Target
         float envW = (layer == TEX_ICE) ? 1.0 : gloss * (N.y > 0.5 ? 1.0 : 0.2);
         color += env * F * envW * (1.0 - puddle);
         color = lerp(color, env, lerp(0.12, 1.0, F) * puddle); // a touch more than Fresnel: puddles read as mirrors
+    }
+
+    // ---- Snow sparkle: tiny ice facets glinting in the sun / moon ----
+    [branch] if (snowAmt > 0.3 && dist < 40.0)
+    {
+        float3 cell = floor(wp * 20.0);
+        float h = Hash31(cell);
+        [branch] if (h < 0.25)
+        {
+            float3 jit = float3(Hash31(cell + 1.3), Hash31(cell + 2.7), Hash31(cell + 4.1)) - 0.5;
+            float3 facetN = normalize(faceN + jit * 0.7);
+            float gs = pow(saturate(dot(facetN, normalize(V + L))), 400.0);
+            float gm = pow(saturate(dot(facetN, normalize(V + Lm))), 400.0);
+            float fade = saturate(1.0 - dist / 40.0) * snowAmt;
+            color += (gSunColor.rgb * gs + MoonColor() * gm * 4.0) * sunVis * 6.0 * fade;
+        }
     }
 
     // ---- Rain beads on wet leaves ----

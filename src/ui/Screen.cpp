@@ -5,6 +5,7 @@
 #include "audio/SoundCue.h"
 #include "game/GameSystem.h"
 #include "game/Player.h"
+#include "ui/Widgets.h"
 
 bool UiManager::OpenByName(const std::string& name, GameContext& ctx)
 {
@@ -81,17 +82,9 @@ bool UiManager::Update(GameContext& ctx, const InputState& input, float dt)
 void UiManager::Draw(const GameContext& ctx, UiDrawList& ui, int width, int height)
 {
     for (auto& s : m_stack) s->Draw(ctx, ui, width, height);
-    if (!drawToasts) return;
-    float y = static_cast<float>(height) - 150.0f;
-    for (auto it = m_toasts.rbegin(); it != m_toasts.rend(); ++it)
-    {
-        float a = std::min(1.0f, std::min(it->time * 6.0f, (it->duration - it->time) * 2.0f));
-        if (a <= 0.0f) continue;
-        uint32_t alpha = static_cast<uint32_t>(a * 255.0f);
-        float w = UiDrawList::TextWidth(it->text.c_str(), 2.0f) + 24.0f;
-        float x = (static_cast<float>(width) - w) * 0.5f;
-        ui.Rect(x, y, w, 28.0f, (static_cast<uint32_t>(a * 170.0f) << 24) | 0x1A2630u, 8.0f);
-        ui.Text(x + 12.0f, y + 6.0f, it->text.c_str(), 2.0f, (it->color & 0x00FFFFFFu) | (alpha << 24));
-        y -= 34.0f;
-    }
+    if (!drawToasts || m_toasts.empty()) return;
+    // Cozy toast pills, drawn after the screens so they stay visible above every menu.
+    UiPainter p;
+    p.Begin(&ui, width, height);
+    UiDrawToasts(p, m_toasts);
 }

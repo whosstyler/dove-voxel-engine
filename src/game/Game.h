@@ -94,6 +94,7 @@ public:
     const GameContext& Context() const { return m_ctx; }
 
     AudioMood audioMood;
+    float masterVolume = 1.0f; // 0..1, set by the pause menu settings (HudSystem), fed to the audio every frame
 
 private:
     void BuildContext(const InputState* input, float dt);

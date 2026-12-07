@@ -16,8 +16,11 @@
 // lakes in natural basins (mountain tarns may spill over their rim), biomes from temperature/humidity,
 // surface layers, caves (spaghetti + cheese + cliff undercuts), ores, bedrock, then features:
 // pre-simulated waterfalls (cliff springs, channels over cliff edges, lake spillways, plunge pools),
-// trees (oaks, birches, spruces, cherries, maples, willows, acacias), fallen logs, boulders, cacti, grass, flowers,
-// ferns, mushrooms, reeds, lily pads, cliff vines and cave mushrooms.
+// trees (oaks, birches, spruces, cherries, maples, willows, acacias, jungle trees, palms, mangroves, giant trees),
+// fallen logs, boulders, ice spikes, cacti, bamboo, grass, flowers, ferns, mushrooms, reeds, lily pads, coral, shells,
+// cliff vines, cave mushrooms and glow worms. Finally surface structures (villages, the player's home, monuments, rifts;
+// see world/gen/surface/SurfaceStructures.h) flatten the terrain columns they stand on and are built into every chunk
+// they overlap.
 // ---------------------------------------------------------------------------------------------
 
 enum class Biome : uint8_t
@@ -39,6 +42,9 @@ enum class Biome : uint8_t
     FlowerMeadow, // dense mixed flowers
     Swamp,        // sea-level mud flats with shallow pools, willows, vines, lily pads
     Savanna,      // dry grass, flat-topped acacias
+    Jungle,       // hot and wet: tall jungle trees, giants trailing vines, ferns, bushes
+    BambooJungle, // jungle with dense bamboo thickets (panda habitat)
+    SnowyPlains,  // open snowfields with powder snow, packed-ice spikes and a few spruces
     Count
 };
 

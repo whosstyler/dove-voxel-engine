@@ -223,7 +223,7 @@ bool SkyRenderer::Init(ID3D11Device* device)
     return true;
 }
 
-void SkyRenderer::Render(ID3D11DeviceContext* ctx)
+void SkyRenderer::Render(ID3D11DeviceContext* ctx, bool drawClouds)
 {
     if (!m->vs || !m->ps) return;
     Impl& s = *m;
@@ -249,7 +249,8 @@ void SkyRenderer::Render(ID3D11DeviceContext* ctx)
     ctx->GetDevice(device.GetAddressOf());
     const int w = static_cast<int>(vp.Width + 0.5f) / CLOUD_DOWNSCALE;
     const int h = static_cast<int>(vp.Height + 0.5f) / CLOUD_DOWNSCALE;
-    if (s.cloudsOk && s.psMarch && s.psResolve && hdrRtv && s.EnsureTargets(device.Get(), w, h))
+    if (!drawClouds) s.histValid = false; // the history is stale when the clouds come back
+    if (drawClouds && s.cloudsOk && s.psMarch && s.psResolve && hdrRtv && s.EnsureTargets(device.Get(), w, h))
     {
         if (!s.noiseReady) s.BakeNoise(ctx);
 

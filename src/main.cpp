@@ -230,7 +230,7 @@ void PrintUsage()
 {
     LogInfo("Usage: VoxelEngine [--seed N] [--rd chunks] [--time 0..1] [--freeze-time] [--size W H] [--novsync]\n"
             "                   [--cam X Y Z yawDeg pitchDeg] [--frames N] [--screenshot out.png]\n"
-            "                   [--weather clear|rain|storm] [--nohud] [--mute] [--load slot]\n"
+            "                   [--weather clear|cloudy|rain|storm|snow|fog|sand] [--nohud] [--mute] [--load slot]\n"
             "                   [--dim 0..5] [--season 0..3]");
 }
 
@@ -257,6 +257,10 @@ bool ParseArgs(int argc, char** argv, Options& o)
             if (w == "clear") o.weather = static_cast<int>(WeatherKind::Clear);
             else if (w == "rain") o.weather = static_cast<int>(WeatherKind::Rain);
             else if (w == "storm") o.weather = static_cast<int>(WeatherKind::Storm);
+            else if (w == "cloudy") o.weather = static_cast<int>(WeatherKind::Cloudy);
+            else if (w == "snow") o.weather = static_cast<int>(WeatherKind::Snow);
+            else if (w == "fog") o.weather = static_cast<int>(WeatherKind::Fog);
+            else if (w == "sand" || w == "sandstorm") o.weather = static_cast<int>(WeatherKind::Sandstorm);
             else
             {
                 PrintUsage();

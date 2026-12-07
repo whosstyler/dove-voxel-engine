@@ -1,7 +1,7 @@
 // Volumetric cumulus clouds (SkyRenderer, see src/render/Sky.cpp):
 //   CSShape / CSDetail / CSWeather - bake the tileable noise textures once (3D shape, 3D erosion detail and the
 //                                    2D coverage noise CloudWeatherNoise from sky.hlsli).
-//   PSMarch   - raymarches the slab CLOUD_BOTTOM..CLOUD_TOP at reduced resolution with a per-frame jittered start;
+//   PSMarch   - raymarches the slab CloudBottom()..CloudTop() (below the islands in the Sky dimension) at reduced resolution with a per-frame jittered start;
 //               Beer-Powder lighting, multiple-scattering octaves, dual-lobe phase (silver linings), sky ambient,
 //               lightning lit from inside. Output: rgb = premultiplied radiance, a = opacity (aerial perspective
 //               folded in so distant clouds dissolve into the sky behind them).
@@ -133,7 +133,7 @@ float CloudIGN(float2 p) { return frac(52.9829189 * frac(dot(p, float2(0.0671105
 // the light march). drift3 = wind offset (xz) of the noise fields.
 float CloudDensity(float3 p, float3 drift3, bool detail, out float h)
 {
-    h = saturate((p.y - CLOUD_BOTTOM) / (CLOUD_TOP - CLOUD_BOTTOM));
+    h = saturate((p.y - CloudBottom()) / (CloudTop() - CloudBottom()));
     float n = gWeatherTex.SampleLevel(gLinearWrap, (p.xz + drift3.xz) / CLOUD_WEATHER_TILE, 0);
     float cov = CloudLocalCoverage(n);
     if (cov < 0.02) return 0.0;
@@ -165,20 +165,21 @@ float4 PSMarch(VSOut i) : SV_Target
 {
     float3 ro = gCameraPos.xyz;
     float3 dir = normalize(ReconstructWorldPos(i.uv, 0.5) - ro);
-    if (gFogParams.w > 0.5) return 0.0; // under water the sky is not drawn
+    if (gFogParams.w > 0.5 || gDimAmbient.w > 0.5) return 0.0; // under water / underground: no sky
 
     // ---- ray / slab intersection ----
+    float cb = CloudBottom(), ct = CloudTop();
     float t0, t1;
     if (abs(dir.y) < 1e-4)
     {
-        if (ro.y < CLOUD_BOTTOM || ro.y > CLOUD_TOP) return 0.0;
+        if (ro.y < cb || ro.y > ct) return 0.0;
         t0 = 0.0;
         t1 = 4000.0;
     }
     else
     {
-        float tb = (CLOUD_BOTTOM - ro.y) / dir.y;
-        float tt = (CLOUD_TOP - ro.y) / dir.y;
+        float tb = (cb - ro.y) / dir.y;
+        float tt = (ct - ro.y) / dir.y;
         t0 = max(min(tb, tt), 0.0);
         t1 = max(tb, tt);
     }
@@ -279,7 +280,8 @@ float4 PSMarch(VSOut i) : SV_Target
     float dist = dsum / wsum;
     float fade = exp(-dist * (0.0007 + 0.0008 * rain));
     // Grazing rays: the slab is squeezed into a thin, aliased band; let it dissolve into the horizon haze.
-    fade *= smoothstep(0.0, 0.07, dir.y);
+    // (Above the slab - the Sky dimension - the same holds for rays grazing it from above.)
+    fade *= smoothstep(0.0, 0.07, ro.y > ct ? -dir.y : dir.y);
     // ... and take on the colour of the air in front of them (orange towards a low sun, grey in the rain).
     float haze = 1.0 - exp(-dist * 0.0005);
     col = lerp(col, GetSkyColor(dir) * (1.0 - T), haze);

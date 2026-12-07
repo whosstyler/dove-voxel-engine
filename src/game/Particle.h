@@ -26,7 +26,8 @@ enum class ParticleType : uint8_t
     HitSpark = 17, // combat impact spark: emissive, stretched along velocity, very short
     Heart = 18,    // friendship heart (rises and pops): unlit, pink
     Smoke = 19,    // dark soft puff (chimneys, fires, magma vents)
-    Glow = 20      // generic soft emissive orb (magic, wisps, crystal motes); colour = emission
+    Glow = 20,     // generic soft emissive orb (magic, wisps, crystal motes); colour = emission
+    Tumbleweed = 21 // desert tumbleweed: a rolling, bouncing ball of twigs (size = diameter); simulated by ParticleSystem
 };
 
 // Drawn by the Renderer as camera-facing billboards in the transparent pass, lit by sun + ambient.

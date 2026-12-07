@@ -325,6 +325,7 @@ void Game::Update(const InputState& input, float dt, int screenW, int screenH)
 
     AudioFrame af;
     af.timeOfDay = m_calendar.timeOfDay;
+    af.masterVolume = masterVolume;
     af.rain = pe.rain;
     af.snowfall = pe.snowfall;
     af.lightning = m_weather->Lightning();
@@ -467,36 +468,66 @@ void Game::SleepUntilMorning()
     Save("autosave");
 }
 
+// Weather fog density of the current frame (set by ComputeEnvironment, added by FogAmount).
+static float g_weatherFog = 0.0f;
+
 void Game::ComputeEnvironment(float dt)
 {
     const bool surface = m_dimension == Dimension::Surface;
-    const bool cold = surface && (IsColdRegion(m_region) || m_calendar.season == Season::Winter);
+    const bool outdoors = surface && m_region != Region::Caves;
+    const float p = m_calendar.SeasonPhase();
+    // The weather picks its next state from the season and the region we stand in.
+    m_weather->SetClimate(m_region, p, m_dimension);
+    // Precipitation falls as snow in cold regions, in winter and during snow weather anywhere on the surface.
+    const bool cold = surface && (IsColdRegion(m_region) || m_calendar.season == Season::Winter ||
+                                  m_weather->Kind() == WeatherKind::Snow);
     m_snowy = Approach(m_snowy, cold ? 1.0f : 0.0f, 0.5f, dt);
+    g_weatherFog = outdoors ? m_weather->Fog() : 0.0f;
 
     // Seasonal snow cover: builds up entering winter and melts as spring arrives.
-    const float p = m_calendar.SeasonPhase();
     float cover = p < 3.5f ? SmoothStep(2.85f, 3.0f, p) : 1.0f - SmoothStep(3.85f, 4.0f, p);
     if (!surface) cover = 0.0f;
     m_snowCover = Approach(m_snowCover, cover, 0.2f, dt);
 
     // Heat haze: deserts at midday, the magma depths always.
     const float noon = SmoothStep(0.35f, 0.5f, m_calendar.timeOfDay) * (1.0f - SmoothStep(0.6f, 0.75f, m_calendar.timeOfDay));
-    float heat = m_dimension == Dimension::Magma ? 1.0f : (surface && IsHotRegion(m_region) ? noon * (1.0f - m_weather->Rain()) : 0.0f);
+    float heat = m_dimension == Dimension::Magma ? 1.0f
+                 : (surface && IsHotRegion(m_region) ? noon * (1.0f - m_weather->Rain()) * (1.0f - 0.6f * m_weather->Sand()) : 0.0f);
     m_heat = Approach(m_heat, heat, 0.5f, dt);
 
     // Wind: slowly veering direction; stronger in rain and storms.
     const float a = 0.7f + 0.6f * std::sin(m_time * 0.013f) + 0.3f * std::sin(m_time * 0.041f);
     m_wind = Vec3(std::cos(a), 0.0f, std::sin(a));
-    float strength = 0.25f + 0.15f * std::sin(m_time * 0.11f) + 0.35f * m_weather->Rain() +
-                     (m_weather->Kind() == WeatherKind::Storm ? 0.3f : 0.0f);
+    // The weather adds its own wind (rain, storms, blizzards, sandstorms); open country is breezier, and
+    // gusts come and go.
+    float strength = 0.25f + 0.15f * std::sin(m_time * 0.11f) + m_weather->Windiness();
+    switch (m_region)
+    {
+    case Region::Desert:
+    case Region::Ocean:
+    case Region::Beach: strength += 0.08f; break;
+    case Region::Mountains:
+    case Region::SnowyPeaks: strength += 0.12f; break;
+    default: break;
+    }
+    const float gust = std::max(0.0f, std::sin(m_time * 0.31f) * std::sin(m_time * 0.17f + 1.3f));
+    strength += 0.25f * gust * gust;
     m_windStrength = Saturate(strength);
+
+    // Extras the particle system needs: fog banks, blowing sand, freezing air (breath), where we look.
+    ParticleWeatherExtras ext;
+    ext.fog = g_weatherFog;
+    ext.sandstorm = outdoors ? m_weather->Sand() : 0.0f;
+    ext.cold = outdoors ? m_snowy : 0.0f;
+    ext.look = m_player->LookDir();
+    m_particles->SetWeatherExtras(ext);
 }
 
 static float FogAmount(Region region, float tod, float rain)
 {
     float dawn = SmoothStep(0.18f, 0.25f, tod) * (1.0f - SmoothStep(0.3f, 0.38f, tod));
     float base = region == Region::Swamp ? 0.45f : 0.0f;
-    return Saturate(base + dawn * 0.35f + rain * 0.25f);
+    return Saturate(base + dawn * 0.35f + rain * 0.25f + g_weatherFog * 0.7f);
 }
 
 void Game::CheckRifts()
@@ -780,7 +811,7 @@ bool Game::Load(const std::string& slot)
     m_stats.health = r.F32(), m_stats.maxHealth = r.F32(), m_stats.energy = r.F32(), m_stats.maxEnergy = r.F32();
     m_stats.coins = r.I32();
     m_spawnPos.x = r.F32(), m_spawnPos.y = r.F32(), m_spawnPos.z = r.F32();
-    m_weather->Set(static_cast<WeatherKind>(std::min<uint8_t>(r.U8(), 2)), true);
+    m_weather->Set(static_cast<WeatherKind>(std::min<uint8_t>(r.U8(), static_cast<uint8_t>(WeatherKind::Count) - 1)), true);
     m_homeKnown = false;
 
     if (r.OpenSection("inventory")) m_inventory.Load(r);

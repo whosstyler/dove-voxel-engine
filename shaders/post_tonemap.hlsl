@@ -1,5 +1,6 @@
 // Composite + tonemap: HDR scene * SSAO + god rays + volumetric light + bloom, underwater distortion/tint, exposure,
-// sun lens flare, PBR Neutral tonemap, colour grading (greyer and cooler in rain), vignette. Output is
+// sun lens flare, PBR Neutral tonemap, colour grading (greyer and cooler in rain), vignette, heat shimmer
+// (gEnv2.y: hot air rippling over the ground and the horizon), damage flash (gEnv2.z: soft red vignette). Output is
 // sRGB-encoded (with dither) into an 8-bit UNORM target that FXAA reads.
 #include "post_common.hlsli"
 #include "sky.hlsli"
@@ -69,7 +70,7 @@ float4 UpsampleHalf(float2 uv, float zC)
 float3 LensFlare(float2 uv)
 {
     float3 s = gSunDir.xyz;
-    float amt = smoothstep(-0.02, 0.06, s.y) * (1.0 - SkyOvercast());
+    float amt = smoothstep(-0.02, 0.06, s.y) * (1.0 - SkyOvercast()) * (gDimAmbient.w > 0.5 ? 0.0 : 1.0);
     if (amt <= 0.0) return 0.0;
     float4 clip = mul(float4(gCameraPos.xyz + s * 1000.0, 1.0), gViewProj);
     if (clip.w <= 0.0) return 0.0;
@@ -123,6 +124,22 @@ float4 PSMain(PostVSOut i) : SV_Target
         float2 off = float2(sin(uv.y * 38.0 + t * 1.9) + 0.5 * sin(uv.y * 91.0 - t * 2.7),
                             cos(uv.x * 33.0 + t * 1.6) + 0.5 * cos(uv.x * 77.0 + t * 2.3));
         uv += off * amp;
+    }
+
+    // Heat haze: refraction shimmer in the hot air near the ground and along the horizon, rising slowly.
+    float heat = gEnv2.y;
+    [branch] if (heat > 0.001 && uw < 0.5)
+    {
+        float hd = gDepth.SampleLevel(gPointClamp, uv, 0);
+        float3 hp = ReconstructWorldPos(uv, min(hd, 0.999999));
+        float3 hdir = normalize(hp - gCameraPos.xyz);
+        float hdist = hd >= 0.99999 ? 1e3 : length(hp - gCameraPos.xyz);
+        float w = heat * saturate(hdist / 40.0) * exp(-abs(hdir.y) * 8.0);
+        float t = gCameraPos.w;
+        float2 hq = uv * float2(gScreenSize.x / gScreenSize.y, 1.0); // aspect-correct ripple cells
+        float2 off = float2(sin(hq.y * 160.0 + t * 6.0 + sin(hq.x * 40.0 + t) * 2.0),
+                            sin(hq.x * 90.0 - t * 1.3) * 0.5 + sin(hq.y * 210.0 + t * 7.5));
+        uv += off * (0.0016 * w);
     }
 
     float exposure = gExposure[0].x;
@@ -179,6 +196,14 @@ float4 PSMain(PostVSOut i) : SV_Target
     float r2 = dot(q, q);
     float vig = 1.0 - (uw > 0.5 ? 0.55 : 0.22) * smoothstep(0.10, 0.95, r2 * 1.35);
     mapped *= vig;
+
+    // Damage: a soft red vignette pulsing in from the edges (and a faint tint over the whole view).
+    float dmg = gEnv2.z;
+    [branch] if (dmg > 0.001)
+    {
+        float edge = smoothstep(0.05, 0.85, r2 * 1.35);
+        mapped = lerp(mapped, float3(0.55, 0.02, 0.02), saturate(dmg * (0.12 + 0.68 * edge)));
+    }
 
     // sRGB-encode with triangular dither so sky gradients don't band; FXAA works on this perceptual space.
     float3 enc = LinearToSRGB(mapped);

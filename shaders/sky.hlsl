@@ -225,9 +225,9 @@ float3 CelestialDir(float3 dir)
     return RotateAxis(dir, axis, ang);
 }
 
-float3 Stars(float3 dir, float t)
+// Stars on the (already rotated) celestial direction cd.
+float3 StarField(float3 cd, float t)
 {
-    float3 cd = CelestialDir(dir);
     float3 sum = 0.0;
     // Two grid scales: many faint stars, a few big bright ones.
     [unroll]
@@ -255,6 +255,44 @@ float3 Stars(float3 dir, float t)
         }
     }
     return sum;
+}
+
+float3 Stars(float3 dir, float t) { return StarField(CelestialDir(dir), t); }
+
+// ---------------------------------------------------------------- dream realm
+// The Dream dimension's void: deep indigo all around, a slowly turning starfield and drifting soft pink /
+// violet nebulae (no sun, no horizon).
+float3 DreamSky(float3 dir, float t)
+{
+    float3 cd = RotateAxis(dir, normalize(float3(0.25, 1.0, 0.1)), t * 0.006);
+    float3 col = DimVoidColor(dir);
+    // nebula: domain-warped fbm on two projections blended by the view direction (no seam at the poles)
+    float2 p = cd.xz / (abs(cd.y) + 0.65) * 1.6;
+    float2 q = float2(atan2(cd.z, cd.x) * 1.2, cd.y * 2.6);
+    float wv = smoothstep(0.35, 0.75, abs(cd.y));
+    float2 u = lerp(q, p, wv);
+    float warp = Fbm(u * 1.3 + 3.1 + t * 0.004, 3);
+    float n = Fbm(u * 1.7 + warp * 1.6 - t * 0.003, 5);
+    float n2 = Fbm(u * 0.8 + 11.0, 3);
+    float cloud = smoothstep(0.42, 0.78, n);
+    float3 neb = lerp(float3(0.95, 0.38, 0.66), float3(0.48, 0.32, 1.0), saturate(n2 * 1.6 - 0.3));
+    neb = lerp(neb, float3(0.35, 0.75, 1.0), smoothstep(0.62, 0.8, n) * 0.35); // a hot cyan core here and there
+    col += neb * cloud * cloud * 0.16;
+    // dark dust lanes through the brightest parts
+    col *= 1.0 - 0.4 * smoothstep(0.55, 0.7, Fbm(u * 4.0 + 7.0, 3)) * cloud;
+    // stars: the usual field plus sparse large coloured ones, twinkling
+    col += StarField(cd, t) * 1.4;
+    float3 cell = floor(cd * 22.0);
+    float3 h = Hash33(cell + 5.3);
+    if (h.x < 0.12)
+    {
+        float3 sp = (cell + 0.3 + 0.4 * Hash33(cell + 1.7)) / 22.0;
+        float dd = length(cd - normalize(sp)) * 22.0;
+        float3 tint = lerp(float3(1.0, 0.7, 0.9), float3(0.6, 0.85, 1.0), h.y);
+        float tw = 0.6 + 0.4 * sin(t * (1.0 + 2.0 * h.z) + h.y * 30.0);
+        col += tint * (exp(-dd * dd * 90.0) * 6.0 + exp(-dd * 9.0) * 0.08) * tw;
+    }
+    return col;
 }
 
 // Faint milky-way band along a tilted great circle, with dark dust lanes.
@@ -344,9 +382,15 @@ float4 PSMain(VSOut i) : SV_Target
     if (gFogParams.w > 0.5)
         return float4(ApplyFog(0.0, gCameraPos.xyz + dir * gFogParams.y * 2.0), 1.0);
 
-    float3 sky = GetSkyColor(dir);
-    float3 col = sky;
     float t = gCameraPos.w;
+    // Enclosed dimensions: no sun, moon or clouds, only the layer's void (the dream realm's starry nebulae).
+    [branch] if (gDimAmbient.w > 0.5)
+        return float4(CurrentDimension() == DIM_DREAM ? DreamSky(dir, t) : DimVoidColor(dir), 1.0);
+
+    float3 sky = GetSkyColor(dir);
+    // Weather / region mist veils the low sky the same way it veils the land (fog colour = SkyFogColor).
+    sky = lerp(sky, MistColor(sky), 1.0 - smoothstep(0.0, 0.45, dir.y));
+    float3 col = sky;
 
     float3 s = gSunDir.xyz;
     float nightAmt = 1.0 - smoothstep(-0.16, 0.04, s.y);

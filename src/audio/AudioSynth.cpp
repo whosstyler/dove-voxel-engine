@@ -10,10 +10,6 @@ namespace audio
 {
 namespace
 {
-constexpr float SR = static_cast<float>(SAMPLE_RATE);
-constexpr float PI_F = 3.14159265358979f;
-constexpr float TWO_PI = 6.28318530717959f;
-constexpr int SUB = 64; // parameters are updated (and smoothed) every SUB samples
 
 // Final mix levels of each layer when its parameter is 1 (measured RMS targets, see the synth test).
 constexpr float K_WIND = 0.20f;
@@ -29,115 +25,6 @@ constexpr float K_DRONE = 0.30f;
 constexpr float K_CRICKET = 0.020f;
 constexpr float K_THUNDER = 0.9f;
 constexpr float MASTER_LEVEL = 0.75f;
-
-float PoleCoef(float fc) { return 1.0f - std::exp(-TWO_PI * std::min(fc, 0.45f * SR) / SR); }
-float Lerp(float a, float b, float t) { return a + (b - a) * t; }
-float Clampf(float v, float lo, float hi) { return std::min(std::max(v, lo), hi); }
-float Sat(float v) { return Clampf(v, 0.0f, 1.0f); }
-float SoftClip(float x)
-{
-    x = Clampf(x, -3.0f, 3.0f);
-    return x * (27.0f + x * x) / (27.0f + 9.0f * x * x);
-}
-// Equal-power pan gains for pan in -1 (left) .. 1 (right).
-float PanL(float pan) { return std::cos((Clampf(pan, -1.0f, 1.0f) + 1.0f) * 0.25f * PI_F); }
-float PanR(float pan) { return std::sin((Clampf(pan, -1.0f, 1.0f) + 1.0f) * 0.25f * PI_F); }
-// Per-block smoothing coefficient for a time constant.
-float BlockAlpha(float tau) { return 1.0f - std::exp(-(static_cast<float>(SUB) / SR) / tau); }
-
-// A parameter that eases towards its target once per block and is interpolated per sample.
-struct Sm
-{
-    float cur = 0.0f, prev = 0.0f;
-    void Step(float target, float alpha)
-    {
-        prev = cur;
-        cur += (target - cur) * alpha;
-    }
-    float At(float t) const { return prev + (cur - prev) * t; }
-};
-
-// Chamberlin state-variable filter; Bp() returns the band-pass output.
-struct Svf
-{
-    float lp = 0.0f, bp = 0.0f;
-    float Bp(float x, float f, float damp)
-    {
-        lp += f * bp;
-        float hp = x - lp - damp * bp;
-        bp += f * hp;
-        return bp;
-    }
-};
-
-float SvfF(float fc) { return std::min(1.2f, 2.0f * std::sin(PI_F * std::min(fc, 0.2f * SR) / SR)); }
-
-// ---- Reverb (Freeverb style, small) ----
-struct Comb
-{
-    std::vector<float> buf;
-    int pos = 0;
-    float store = 0.0f;
-    void Init(int n) { buf.assign(static_cast<size_t>(n), 0.0f); }
-    float Process(float in, float fb, float damp)
-    {
-        float out = buf[static_cast<size_t>(pos)];
-        store = out * (1.0f - damp) + store * damp;
-        buf[static_cast<size_t>(pos)] = in + store * fb;
-        if (++pos >= static_cast<int>(buf.size())) pos = 0;
-        return out;
-    }
-};
-
-struct Allpass
-{
-    std::vector<float> buf;
-    int pos = 0;
-    void Init(int n) { buf.assign(static_cast<size_t>(n), 0.0f); }
-    float Process(float in)
-    {
-        float b = buf[static_cast<size_t>(pos)];
-        float out = b - in;
-        buf[static_cast<size_t>(pos)] = in + b * 0.5f;
-        if (++pos >= static_cast<int>(buf.size())) pos = 0;
-        return out;
-    }
-};
-
-struct Reverb
-{
-    Comb combL[4], combR[4];
-    Allpass apL[2], apR[2];
-    Reverb()
-    {
-        static const int cl[4] = {1116, 1188, 1277, 1356};
-        for (int i = 0; i < 4; ++i)
-        {
-            combL[i].Init(cl[i]);
-            combR[i].Init(cl[i] + 23);
-        }
-        apL[0].Init(556);
-        apL[1].Init(441);
-        apR[0].Init(556 + 23);
-        apR[1].Init(441 + 23);
-    }
-    void Process(float in, float& outL, float& outR)
-    {
-        float l = 0.0f, r = 0.0f;
-        for (int i = 0; i < 4; ++i)
-        {
-            l += combL[i].Process(in, 0.83f, 0.35f);
-            r += combR[i].Process(in, 0.83f, 0.35f);
-        }
-        for (int i = 0; i < 2; ++i)
-        {
-            l = apL[i].Process(l);
-            r = apR[i].Process(r);
-        }
-        outL = l * 0.25f;
-        outR = r * 0.25f;
-    }
-};
 
 // ---- Bird / frog calls: a sequence of gliding notes ----
 struct Note
@@ -220,6 +107,8 @@ Profile ProfileOf(Material m)
     case Material::Wood: return {400, 3500, 2000, 0.35f, 0.0f, 60, 0.12f, 230, 0.85f, 40, 1.0f, 1.9f, 0.35f, 4.5f};
     case Material::Water: return {250, 700, 3800, 1.0f, 0.004f, 11, 0.38f, 520, 0.30f, 14, 1.00004f, 1, 0, 1.1f};
     case Material::Glass: return {2500, 9000, 7000, 0.5f, 0.020f, 30, 0.25f, 2900, 0.45f, 22, 1.0f, 1.47f, 0.60f, 2.4f};
+    case Material::Leaves: return {1800, 7500, 4000, 1.0f, 0.030f, 12, 0.26f, 0, 0, 0, 1.0f, 1, 0, 1.2f};
+    case Material::Mud: return {120, 1100, 350, 1.0f, 0.0f, 13, 0.30f, 130, 0.55f, 18, 1.00005f, 1.5f, 0.20f, 2.0f};
     default: break;
     }
     return {600, 4000, 2000, 1.0f, 0.0f, 30, 0.12f, 120, 0.4f, 40, 1.0f, 1, 0, 1.0f};
@@ -246,7 +135,7 @@ struct Synth::Impl
     float Range(float a, float b) { return a + (b - a) * R01(); }
 
     // Smoothed parameters.
-    Sm wind, whistle, fall, fallPan, fallDark, babble, babblePan, lap, lapPan, rain, cover, uw, rev, master;
+    Sm wind, whistle, fall, fallPan, fallDark, babble, babblePan, lap, lapPan, rain, cover, uw, rev, master, sfxVol;
     float masterTarget = 1.0f;
 
     // Layer state.
@@ -277,6 +166,9 @@ struct Synth::Impl
     Thunder thunder[3];
     SfxVoice sfx[28];
     Reverb reverb;
+    CueBank cues;
+    Beds beds{cues};
+    Music music;
 
     float uwZ[2] = {};
     float rmsAcc = 0.0f;
@@ -288,6 +180,7 @@ struct Synth::Impl
         rain.cur = rain.prev = 0.0f;
         master.cur = master.prev = 0.0f;
         rev.cur = rev.prev = 1.0f;
+        sfxVol.cur = sfxVol.prev = 1.0f;
         for (int i = 0; i < 4; ++i)
         {
             Cricket& c = crickets[i];
@@ -562,6 +455,13 @@ struct Synth::Impl
         uw.Step(tp.underwater, aFast);
         rev.Step(tp.reverb, aMid);
         master.Step(tp.master, BlockAlpha(0.06f));
+        sfxVol.Step(tp.sfxVolume * tp.duck, BlockAlpha(0.15f));
+
+        // ---- cue voices, region beds and music render into scratch buffers that join the mix below ----
+        float xL[SUB] = {}, xR[SUB] = {}, xRv[SUB] = {}, mL[SUB] = {}, mR[SUB] = {};
+        cues.Render(xL, xR, xRv, n);
+        beds.Render(tp.beds, xL, xR, xRv, n);
+        music.Render(tp.music, mL, mR, n);
 
         // ---- Random events: calls ----
         const float blocksPerSec = SR / static_cast<float>(SUB);
@@ -674,7 +574,7 @@ struct Synth::Impl
         for (int i = 0; i < n; ++i)
         {
             const float t = static_cast<float>(i + 1) * inv;
-            float L = 0.0f, R = 0.0f, rv = 0.0f;
+            float L = xL[i], R = xR[i], rv = xRv[i];
 
             // wind
             const float gWind = wind.At(t) * (0.35f + 1.1f * gust) * K_WIND;
@@ -917,6 +817,9 @@ struct Synth::Impl
             float revG = revScale * (1.0f - uw.At(t));
             L += wl * revG;
             R += wr * revG;
+            const float sv = sfxVol.At(t);
+            L = L * sv + mL[i];
+            R = R * sv + mR[i];
             if (uwOn)
             {
                 uwZ[0] += uwA * (L - uwZ[0]);
@@ -944,6 +847,15 @@ Synth::~Synth() = default;
 
 void Synth::PlaySfx(const SfxEvent& e) { m->Play(e); }
 void Synth::PlayThunder(float delay, float distance01, float strength) { m->SpawnThunder(delay, distance01, strength); }
+void Synth::PlayCue(const CuePlay& p) { m->cues.Play(p); }
+void Synth::SeedMusic(uint32_t seed, float initialGap)
+{
+    m->music.Seed(seed);
+    m->music.SetInitialGap(initialGap);
+}
+int Synth::CurrentMusicTheme() const { return m->music.CurrentTheme(); }
+uint32_t Synth::MusicPieces() const { return m->music.PiecesStarted(); }
+int Synth::ActiveCues() const { return m->cues.ActiveVoices(); }
 
 void Synth::Render(float* out, int frames)
 {

@@ -284,7 +284,7 @@ bool PostProcess::ReloadShaders(ID3D11Device* device)
 }
 
 void PostProcess::Apply(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* hdrScene, ID3D11ShaderResourceView* depth,
-                        ID3D11RenderTargetView* backBuffer, ID3D11ShaderResourceView* shadowMaps)
+                        ID3D11RenderTargetView* backBuffer, ID3D11ShaderResourceView* shadowMaps, bool pointLights)
 {
     Impl& s = *m;
     if (!s.ready || !s.vs || !hdrScene || !depth || !backBuffer) return;
@@ -342,13 +342,15 @@ void PostProcess::Apply(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* hdrS
     }
 
     // ---- 3b. volumetric light (half res): shadow-mapped march, then depth-aware blur H, V ----
-    // Without shadow maps (sun and moon below the horizon) there is no direct light to scatter: skipped.
+    // Without shadow maps (sun and moon below the horizon) only the point lights' glow is left to scatter;
+    // without either the pass is skipped.
     ID3D11ShaderResourceView* vol = nullptr;
-    if (shadowMaps && s.psVol && s.psVolBlur)
+    if ((shadowMaps || pointLights) && s.psVol && s.psVolBlur)
     {
         PostParams v;
         v.p0[0] = static_cast<float>(s.frame++ % 64u);
         v.p0[1] = VOLUMETRIC_STRENGTH;
+        v.p0[2] = shadowMaps ? 1.0f : 0.0f;
         s.Pass(ctx, s.psVol.Get(), s.volA.rtv.Get(), s.halfW, s.halfH, s.blendOff.Get(), {depth, shadowMaps}, v);
         PostParams bh;
         bh.p0[0] = 1.0f / static_cast<float>(s.halfW);

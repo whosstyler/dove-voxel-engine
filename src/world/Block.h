@@ -84,11 +84,121 @@ enum class TextureId : uint8_t
     DryTallGrass,
 
     // ---- Surface3 (surface biomes, villages, monuments) ----
+    JungleLogSide,
+    JungleLeaves,
+    JungleGrassTop,
+    JungleGrassSide,
+    Bamboo,
+    PalmLogSide,
+    PalmLeaves,
+    CoralPink,
+    CoralOrange,
+    CoralBlue,
+    Seashells,
+    DeadBush,
+    PowderSnow,
+    PackedIce,
+    ChiseledSandstone,
+    SandstoneBricks,
+    MangroveRoots,
+    GlowWorms,      // emissive
+    CopperOre,
+    GoldOre,
+    StoneBricks,
+    Bricks,
+    Plaster,
+    DarkPlanks,
+    CherryPlanks,
+    Thatch,
+    RoofRed,
+    RoofBlue,
+    RoofPink,
+    PathTop,
+    FenceSide,
+    FenceTop,
+    Lantern,        // emissive
+    PaperLantern,   // emissive
+    BedSide,
+    BedTop,
+    TableSide,
+    Bookshelf,
+    TaskBoard,
+    ChestSide,
+    Mailbox,
+    BarrelSide,
+    HaySide,
+    BenchSide,
+    Awning,
+    Marble,
+    PillarSide,
+    AncientBricks,
+    RuneStone,      // emissive
+    LoreTablet,
+    SpireCrystal,   // emissive
+    RedLacquer,
+    RiftStone,      // emissive
 
     // ---- Underworld (caves, crystal, lost jungle, magma, dream, sky) ----
+    Shale,          // crystal caverns base rock (dark blue-grey)
+    CrystalCyan,    // emissive
+    CrystalViolet,  // emissive
+    CrystalPink,    // emissive
+    CrystalShard,   // emissive cross sprite
+    Amethyst,
+    Calcite,
+    GlowMoss,       // emissive specks
+    CrystalOre,
+    MoonstoneOre,
+    JungleMossTop,
+    JungleMossSide,
+    GlowVines,      // emissive cross sprite
+    GlowFlower,     // emissive cross sprite
+    MushroomStem,
+    GlowCapBlue,    // emissive
+    GlowCapPink,    // emissive
+    RootSide,
+    GlowJungleLeaves, // bioluminescent tips (lost jungle)
+    JadeOre,
+    AncientBrick,
+    AncientTile,
+    AncientPillar,
+    BasaltSide,
+    BasaltTop,
+    Blackstone,
+    Lava,           // emissive
+    MagmaRock,      // emissive veins
+    Obsidian,
+    Ash,
+    EmberVentTop,   // emissive
+    MagmiteOre,
+    StarSand,
+    DreamGrassTop,
+    DreamGrassSide,
+    DreamStone,
+    NebulaCrystal,  // emissive
+    MoonwoodSide,
+    DreamLeaves,    // emissive
+    DreamFlower,    // emissive cross sprite
+    StarlightOre,
+    Cloud,
+    SkyglassOre,
+    // RuneStone, Marble and RiftStone are shared with Surface3 above.
 
     // ---- Gameplay (crops, furniture, ores, dungeon blocks) ----
-
+    FarmlandTop,
+    FarmlandWetTop,
+    WorkbenchTop,
+    WorkbenchSide,
+    FurnaceFront,
+    FurnaceTop,
+    StoveSide,
+    StoveTop,
+    AnvilTop,
+    AnvilSide,
+    LoomSide,
+    LoomTop,
+    StorageChestSide,
+    ChestTop,
     Count
 };
 
@@ -156,11 +266,109 @@ enum class BlockId : uint8_t
     DryTallGrass,
 
     // ---- Surface3 (surface biomes, villages, monuments) ----
+    JungleLog,
+    JungleLeaves,
+    JungleGrass,
+    Bamboo,
+    PalmLog,
+    PalmLeaves,
+    CoralPink,
+    CoralOrange,
+    CoralBlue,
+    Seashells,
+    DeadBush,
+    PowderSnow,
+    PackedIce,
+    ChiseledSandstone,
+    SandstoneBricks,
+    MangroveRoots,
+    GlowWorms,
+    CopperOre,
+    GoldOre,
+    StoneBricks,
+    Bricks,
+    Plaster,
+    DarkPlanks,
+    CherryPlanks,
+    Thatch,
+    RoofRed,
+    RoofBlue,
+    RoofPink,
+    DirtPath,
+    Fence,
+    Lantern,
+    PaperLantern,
+    Bed,
+    Table,
+    Bookshelf,
+    TaskBoard,
+    AncientChest,
+    Mailbox,
+    Barrel,
+    HayBale,
+    Bench,
+    Awning,
+    Marble,
+    MarblePillar,
+    AncientBricks,
+    RuneStone,
+    LoreTablet,
+    SpireCrystal,
+    RedLacquer,
+    RiftStone,
 
     // ---- Underworld (caves, crystal, lost jungle, magma, dream, sky) ----
+    Shale,
+    CrystalCyan,
+    CrystalViolet,
+    CrystalPink,
+    CrystalShard,
+    Amethyst,
+    Calcite,
+    GlowMoss,
+    CrystalOre,
+    MoonstoneOre,
+    JungleMoss,
+    GlowVines,
+    GlowFlower,
+    MushroomStem,
+    GlowCapBlue,
+    GlowCapPink,
+    AncientRoot,
+    GlowJungleLeaves,
+    JadeOre,
+    AncientBrick,
+    AncientTile,
+    AncientPillar,
+    Basalt,
+    Blackstone,
+    Lava, // opaque, emissive, solid crust (the RiftSystem burns whoever stands on it)
+    MagmaRock,
+    Obsidian,
+    Ash,
+    EmberVent,
+    MagmiteOre,
+    StarSand,
+    DreamGrass,
+    DreamStone,
+    NebulaCrystal,
+    MoonwoodLog,
+    DreamLeaves,
+    DreamFlower,
+    StarlightOre,
+    Cloud,
+    SkyglassOre,
+    // RuneStone, Marble and RiftStone are shared with Surface3 above.
 
     // ---- Gameplay (crops, furniture, ores, dungeon blocks) ----
-
+    Farmland,    // tilled soil (hoe); crops grow on it
+    WetFarmland, // watered farmland (watering can / rain); dries again at the start of the next day
+    Workbench,   // crafting stations: RMB opens their recipe screen
+    Furnace,
+    CookingStove,
+    Anvil,
+    Loom,
+    Chest,       // 27 slots of storage (saved per position by the CraftingSystem)
     Count
 };
 

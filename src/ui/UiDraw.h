@@ -7,13 +7,22 @@
 // Retained list of 2D draw commands for one frame, built by game/UI code and drawn by HudRenderer onto
 // the back buffer after post-processing (pixel coordinates, origin top-left, y down). Colours are sRGB
 // RGBA8 (R in the low byte, 0xAABBGGRR) as everywhere else.
-// Text uses the built-in pixel font: glyph cell = 8 * scale pixels; '\n' starts a new line.
+// Text uses the built-in pixel font: glyph cell = 8 * scale pixels; '\n' starts a new line (line step =
+// 10 * scale). Fractional scales are fine (the font is sampled "sharp bilinear").
+// Most code should not use this directly but the scaled helpers in ui/Widgets.h (UiPainter / Gui).
 // ---------------------------------------------------------------------------------------------
+inline uint32_t NextUiImageUid()
+{
+    static uint32_t counter = 0;
+    return ++counter;
+}
+
 struct UiImage
 {
     int width = 0, height = 0;
     std::vector<uint32_t> pixels; // sRGB RGBA8, row-major
     uint32_t version = 0;         // bump after changing pixels; the renderer re-uploads when it changes
+    uint32_t uid = NextUiImageUid(); // lets the renderer tell a new image from a dead one at the same address
 };
 
 enum class UiCmdType : uint8_t
@@ -23,7 +32,8 @@ enum class UiCmdType : uint8_t
     ItemIcon, // item icon (block isometric / sprite) with optional stack count
     Image,    // UiImage (maps, portraits)
     PushClip,
-    PopClip
+    PopClip,
+    Shadow    // soft drop shadow of a rounded box (x,y,w,h = the box; border = softness in pixels)
 };
 
 struct UiCmd
@@ -33,13 +43,15 @@ struct UiCmd
     uint32_t color = 0xFFFFFFFFu;  // fill / text / tint
     uint32_t color2 = 0;           // Rect: bottom gradient colour (0 = same as color); Text: shadow colour
     uint32_t borderColor = 0;
-    float radius = 0, border = 0;  // Rect corner radius and border width (pixels)
+    float radius = 0, border = 0;  // Rect corner radius and border width (pixels); Image: rounded mask radius
     float scale = 1;               // Text scale (glyph = 8*scale px)
     int align = 0;                 // Text: 0 left, 1 centre, 2 right (relative to x)
     uint16_t item = 0;             // ItemIcon: ItemId
     int count = 0;                 // ItemIcon: stack count drawn bottom-right when > 1
     const UiImage* image = nullptr; // Image (must stay alive until the frame is rendered)
     uint32_t textOffset = 0, textLength = 0; // into UiDrawList::text
+    float u0 = 0, v0 = 0, u1 = 1, v1 = 1;    // Image: sub-rectangle of the image
+    float angle = 0;                          // Image: rotation (radians, clockwise) around its centre
 };
 
 class UiDrawList
@@ -49,6 +61,7 @@ public:
     {
         cmds.clear();
         text.clear();
+        replacesHotbar = false;
     }
     void Rect(float x, float y, float w, float h, uint32_t color, float radius = 0, uint32_t borderColor = 0,
               float border = 0, uint32_t bottomColor = 0)
@@ -61,6 +74,17 @@ public:
         c.radius = radius;
         c.borderColor = borderColor;
         c.border = border;
+        cmds.push_back(c);
+    }
+    // Soft shadow under a rounded box (draw before the box, offset by the caller).
+    void Shadow(float x, float y, float w, float h, float radius, float softness, uint32_t color)
+    {
+        UiCmd c;
+        c.type = UiCmdType::Shadow;
+        c.x = x, c.y = y, c.w = w, c.h = h;
+        c.color = color;
+        c.radius = radius;
+        c.border = softness;
         cmds.push_back(c);
     }
     void Text(float x, float y, const char* str, float scale = 2.0f, uint32_t color = 0xFFFFFFFFu, int align = 0,
@@ -97,6 +121,20 @@ public:
         c.color = tint;
         cmds.push_back(c);
     }
+    // Image with a sub-rectangle (u0,v0)-(u1,v1), a rotation around its centre and an optional rounded mask.
+    void ImageEx(float x, float y, float w, float h, const UiImage* img, uint32_t tint, float angle = 0.0f,
+                 float maskRadius = 0.0f, float u0 = 0.0f, float v0 = 0.0f, float u1 = 1.0f, float v1 = 1.0f)
+    {
+        UiCmd c;
+        c.type = UiCmdType::Image;
+        c.x = x, c.y = y, c.w = w, c.h = h;
+        c.image = img;
+        c.color = tint;
+        c.angle = angle;
+        c.radius = maskRadius;
+        c.u0 = u0, c.v0 = v0, c.u1 = u1, c.v1 = v1;
+        cmds.push_back(c);
+    }
     void PushClip(float x, float y, float w, float h)
     {
         UiCmd c;
@@ -109,6 +147,17 @@ public:
         UiCmd c;
         c.type = UiCmdType::PopClip;
         cmds.push_back(c);
+    }
+    // Appends all commands of another list (its text is re-based).
+    void Append(const UiDrawList& o)
+    {
+        const uint32_t base = static_cast<uint32_t>(text.size());
+        text += o.text;
+        const size_t first = cmds.size();
+        cmds.insert(cmds.end(), o.cmds.begin(), o.cmds.end());
+        for (size_t i = first; i < cmds.size(); ++i)
+            if (cmds[i].type == UiCmdType::Text) cmds[i].textOffset += base;
+        replacesHotbar = replacesHotbar || o.replacesHotbar;
     }
 
     // Pixel width of the longest line of `str` at `scale` (fixed-width font: 8 * scale per glyph).
@@ -128,7 +177,17 @@ public:
         best = cur > best ? cur : best;
         return static_cast<float>(best) * 8.0f * scale;
     }
+    // Pixel height of all lines of `str` (line step 10 * scale, last line 8 * scale).
+    static float TextHeight(const char* str, float scale = 2.0f)
+    {
+        int lines = 1;
+        for (const char* p = str; p && *p; ++p)
+            if (*p == '\n') ++lines;
+        return (static_cast<float>(lines - 1) * 10.0f + 8.0f) * scale;
+    }
 
     std::vector<UiCmd> cmds;
     std::string text;
+    // Set by the HUD system every frame: the renderer's old block-only hotbar is hidden.
+    bool replacesHotbar = false;
 };

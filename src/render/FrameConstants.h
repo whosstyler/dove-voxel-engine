@@ -1,6 +1,8 @@
 #pragma once
 #include <DirectXMath.h>
 
+#include <cstdint>
+
 // Mirrors `cbuffer FrameCB : register(b0)` in shaders/common.hlsli. Keep both in sync.
 // Matrices are stored as DirectXMath produces them (row-vector convention, v' = v * M) and declared
 // row_major in HLSL, so NO transpose on upload: mul(float4(p, 1), gViewProj).
@@ -33,5 +35,19 @@ struct alignas(16) FrameConstants
                                            // z = ground snow cover 0..1, w = weather fog density 0..1
     DirectX::XMFLOAT4 env2;                // x = snowfall 0..1 (precipitation falling as snow), y = heat haze 0..1,
                                            // z = damage flash 0..1 (red vignette), w = Region id at the camera
+    DirectX::XMFLOAT4 dimAmbient;          // rgb = ambient of an enclosed dimension (lit without sky light),
+                                           // w = 1 in the underground dimensions (no sun, sky or clouds)
+    DirectX::XMFLOAT4 dimFog;              // rgb = underground fog / void colour, w = its extinction per block
+    DirectX::XMFLOAT4 regionFog;           // rgb = mist tint of the camera's region (1 = neutral), w = region haze 0..1
 };
+
+// Mirrors `cbuffer LightsCB : register(b3)` in shaders/common.hlsli.
+struct alignas(16) LightConstants
+{
+    uint32_t count[4];             // x = number of lights
+    DirectX::XMFLOAT4 posRadius[64]; // MAX_POINT_LIGHTS
+    DirectX::XMFLOAT4 color[64];
+    uint32_t tiles[16 * 9 / 2][4]; // LIGHT_TILES_X x LIGHT_TILES_Y 64-bit light masks, two tiles per row
+};
+static_assert(sizeof(LightConstants) % 16 == 0, "cbuffer size must be a multiple of 16");
 static_assert(sizeof(FrameConstants) % 16 == 0, "cbuffer size must be a multiple of 16");

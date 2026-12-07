@@ -1,5 +1,6 @@
-// HUD renderer: hotbar with isometric block icons, block-name popup, F3 debug overlay with a built-in 8x8 font.
-// Everything is a batch of screen-space quads drawn with one draw call (shaders/hud.hlsl).
+// HUD renderer: UiDrawList (rounded rects, shadows, text, item icons, images, clip rects), the legacy block
+// hotbar, and the F3 debug overlay with a built-in 8x8 font. Everything is a batch of screen-space quads
+// (shaders/hud.hlsl); the batch is flushed whenever the scissor rect or the bound UiImage changes.
 #include "render/Hud.h"
 
 #include <wrl/client.h>
@@ -10,10 +11,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_map>
 #include <vector>
 
 #include "core/Log.h"
+#include "game/Items.h"
 #include "render/ShaderUtil.h"
+#include "world/Block.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -76,7 +80,11 @@ constexpr int FONT_ROWS = 6;
 constexpr int FONT_TEX_W = FONT_COLS * 8;
 constexpr int FONT_TEX_H = FONT_ROWS * 8;
 constexpr int GLYPH_ADVANCE = 7; // glyph cells are 8 wide but the ink uses at most 7 columns
-constexpr size_t MAX_VERTS = 24576;
+constexpr size_t MAX_VERTS = 6 * 16384;
+constexpr int ATLAS_CELL = 32;  // item sprite cell (pixels)
+constexpr int ATLAS_COLS = 32;  // 32 x 32 cells = 1024 item sprites
+constexpr int ATLAS_SIZE = ATLAS_CELL * ATLAS_COLS;
+constexpr int IMAGE_EVICT_FRAMES = 240;
 
 struct Vtx
 {
@@ -100,6 +108,27 @@ struct Col
 Col Srgb(float r, float g, float b, float a = 1.0f)
 {
     return {std::pow(r, 2.2f), std::pow(g, 2.2f), std::pow(b, 2.2f), a};
+}
+
+// sRGB byte -> linear float (the back buffer RTV is sRGB, so vertex colours must be linear).
+struct SrgbLut
+{
+    float v[256];
+    SrgbLut()
+    {
+        for (int i = 0; i < 256; ++i)
+        {
+            float c = static_cast<float>(i) / 255.0f;
+            v[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+        }
+    }
+};
+
+Col Unpack(uint32_t c, float alphaMul = 1.0f)
+{
+    static const SrgbLut lut;
+    return {lut.v[c & 255], lut.v[(c >> 8) & 255], lut.v[(c >> 16) & 255],
+            static_cast<float>((c >> 24) & 255) / 255.0f * alphaMul};
 }
 
 float Saturate(float x) { return std::max(0.0f, std::min(1.0f, x)); }
@@ -134,10 +163,38 @@ struct HudRenderer::Impl
     ComPtr<ID3D11BlendState> blend;
     ComPtr<ID3D11RasterizerState> raster;
     ComPtr<ID3D11DepthStencilState> depth;
+    ComPtr<ID3D11SamplerState> linear;
+    ComPtr<ID3D11Texture2D> atlasTex;
+    ComPtr<ID3D11ShaderResourceView> atlasSrv;
     ID3D11ShaderResourceView* blockTex = nullptr; // not owned
+    ID3D11Device* device = nullptr;               // not owned
     bool shadersOk = false;
 
     std::vector<Vtx> verts;
+
+    // Item sprites: ItemId -> atlas cell + 1 (0 = not painted yet). Painted on first use.
+    std::vector<uint16_t> itemCell;
+    int nextCell = 0;
+
+    // UiImages uploaded as textures, keyed by address and validated by uid/version.
+    struct ImgEntry
+    {
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        int w = 0, h = 0;
+        uint32_t uid = 0, version = 0;
+        uint32_t lastFrame = 0;
+    };
+    std::unordered_map<const UiImage*, ImgEntry> images;
+    uint32_t frameNo = 0;
+
+    // Per-Render state (the pipeline is set up lazily by the first Flush).
+    ID3D11DeviceContext* dc = nullptr;
+    ID3D11RenderTargetView* rtv = nullptr;
+    float W = 0.0f, H = 0.0f;
+    bool pipelineSet = false;
+    ID3D11ShaderResourceView* boundImage = nullptr;
+    std::vector<D3D11_RECT> clips;
 
     // Selected-slot / block change tracking for the animations.
     int lastSlot = -1;
@@ -145,13 +202,24 @@ struct HudRenderer::Impl
     float changeTime = -100.0f;
 
     // ---- batching helpers -------------------------------------------------------------------------------
+    void Flush(); // defined below
+
+    // Per-corner colours (vertical gradients); order: top-left, top-right, bottom-right, bottom-left.
+    void QuadC(const float px[4], const float py[4], const float u[4], const float v[4], const Col c[4], float kind,
+               float layer, float radius, float border, float w, float h)
+    {
+        if (verts.size() + 6 > MAX_VERTS) Flush();
+        static const int order[6] = {0, 1, 2, 0, 2, 3};
+        for (int k : order)
+            verts.push_back(
+                {px[k], py[k], u[k], v[k], c[k].r, c[k].g, c[k].b, c[k].a, kind, layer, radius, border, w, h});
+    }
+
     void Quad(const float px[4], const float py[4], const float u[4], const float v[4], Col c, float kind,
               float layer, float radius, float border, float w, float h)
     {
-        if (verts.size() + 6 > MAX_VERTS) return;
-        static const int order[6] = {0, 1, 2, 0, 2, 3};
-        for (int k : order)
-            verts.push_back({px[k], py[k], u[k], v[k], c.r, c.g, c.b, c.a, kind, layer, radius, border, w, h});
+        const Col cs[4] = {c, c, c, c};
+        QuadC(px, py, u, v, cs, kind, layer, radius, border, w, h);
     }
 
     void Rect(float x, float y, float w, float h, Col c, float kind, float layer, float radius, float border,
@@ -197,11 +265,11 @@ struct HudRenderer::Impl
     }
 
     // One textured isometric cube / flat sprite centred at (cx, cy) with "radius" r (centre to top corner).
-    void BlockIcon(BlockId id, float cx, float cy, float r)
+    void BlockIcon(BlockId id, float cx, float cy, float r, Col mul = {1, 1, 1, 1})
     {
         if (id == BlockId::Air) return;
         const BlockInfo& info = GetBlockInfo(id);
-        const Col white = {1, 1, 1, 1};
+        const Col white = mul;
         Col foliage = Srgb(0.50f, 0.76f, 0.28f);
 
         if (info.render == RenderType::Cross)
@@ -223,7 +291,7 @@ struct HudRenderer::Impl
 
         auto face = [&](Face f, const float xs[4], const float ys[4], float shade)
         {
-            Col tint = {shade, shade, shade, 1.0f};
+            Col tint = {shade * mul.r, shade * mul.g, shade * mul.b, mul.a};
             if (info.foliageFaces & (1u << f))
             {
                 tint.r *= foliage.r;
@@ -257,6 +325,292 @@ struct HudRenderer::Impl
             const float xs[4] = {0, urX, lrX, botX};
             const float ys[4] = {0, urY, lrY, botY};
             face(FACE_POS_X, xs, ys, 0.56f);
+        }
+    }
+
+    // ---- game UI (UiDrawList) ---------------------------------------------------------------------------
+    void SetupPipeline();
+    void ApplyScissor()
+    {
+        D3D11_RECT r = clips.empty() ? D3D11_RECT{0, 0, static_cast<LONG>(W), static_cast<LONG>(H)} : clips.back();
+        dc->RSSetScissorRects(1, &r);
+    }
+
+    void EmitRect(const UiCmd& c)
+    {
+        if (c.w <= 0.0f || c.h <= 0.0f) return;
+        const float r = std::max(0.0f, std::min(c.radius, std::min(c.w, c.h) * 0.5f));
+        const float px[4] = {c.x, c.x + c.w, c.x + c.w, c.x};
+        const float py[4] = {c.y, c.y, c.y + c.h, c.y + c.h};
+        const float u[4] = {0, 1, 1, 0}, v[4] = {0, 0, 1, 1};
+        const Col top = Unpack(c.color);
+        const Col bot = c.color2 ? Unpack(c.color2) : top;
+        if (top.a > 0.0f || bot.a > 0.0f)
+        {
+            const Col cs[4] = {top, top, bot, bot};
+            QuadC(px, py, u, v, cs, 0.0f, 0.0f, r, 0.0f, c.w, c.h);
+        }
+        if (c.border > 0.0f && (c.borderColor >> 24) != 0)
+        {
+            const Col b = Unpack(c.borderColor);
+            const Col cs[4] = {b, b, b, b};
+            QuadC(px, py, u, v, cs, 0.0f, 0.0f, r, std::min(c.border, std::min(c.w, c.h) * 0.5f), c.w, c.h);
+        }
+    }
+
+    void EmitShadow(const UiCmd& c)
+    {
+        const Col col = Unpack(c.color);
+        if (col.a <= 0.0f) return;
+        SoftShadow(c.x, c.y, c.w, c.h, c.radius, std::max(1.0f, c.border), col);
+    }
+
+    void Glyphs(const char* s, int n, float x, float y, float cell, Col col)
+    {
+        for (int i = 0; i < n; ++i, x += cell)
+        {
+            int ch = static_cast<unsigned char>(s[i]);
+            if (ch <= 32 || ch > 126) continue;
+            int idx = ch - 32;
+            float u0 = static_cast<float>((idx % FONT_COLS) * 8) / FONT_TEX_W;
+            float v0 = static_cast<float>((idx / FONT_COLS) * 8) / FONT_TEX_H;
+            Rect(x, y, cell, cell, col, 2.0f, 0.0f, 0.0f, 0.0f, u0, v0, u0 + 8.0f / FONT_TEX_W,
+                 v0 + 8.0f / FONT_TEX_H);
+        }
+    }
+
+    // Multi-line text with alignment and an offset shadow (colour2 alpha is relative to the text alpha).
+    void EmitText(const char* s, int len, float x, float y, float scale, uint32_t color, uint32_t shadow, int align)
+    {
+        const Col col = Unpack(color);
+        if (col.a <= 0.0f) return;
+        Col sh = Unpack(shadow);
+        sh.a *= col.a;
+        const float cell = 8.0f * scale, step = 10.0f * scale;
+        const float so = std::max(1.0f, std::round(scale * 0.5f));
+        const char* end = s + len;
+        y = std::floor(y + 0.5f);
+        for (const char* line = s;;)
+        {
+            const char* e = line;
+            while (e < end && *e != '\n') ++e;
+            const int n = static_cast<int>(e - line);
+            const float w = static_cast<float>(n) * cell;
+            float lx = x - (align == 1 ? w * 0.5f : (align == 2 ? w : 0.0f));
+            lx = std::floor(lx + 0.5f);
+            if (sh.a > 0.0f) Glyphs(line, n, lx + so, y + so, cell, sh);
+            Glyphs(line, n, lx, y, cell, col);
+            if (e >= end) break;
+            line = e + 1;
+            y += step;
+        }
+    }
+
+    // Atlas cell of an item sprite (painted on first use); -1 when the atlas is full.
+    static void PaintBlob(uint32_t* px, uint32_t color)
+    {
+        const float cr = static_cast<float>(color & 255), cg = static_cast<float>((color >> 8) & 255),
+                    cb = static_cast<float>((color >> 16) & 255);
+        for (int y = 0; y < ATLAS_CELL; ++y)
+            for (int x = 0; x < ATLAS_CELL; ++x)
+            {
+                const float dx = x + 0.5f - 16.0f, dy = y + 0.5f - 17.0f;
+                const float d = std::sqrt(dx * dx + dy * dy);
+                if (d > 11.0f) continue;
+                float shade = 0.92f - (dx + dy) * 0.022f;
+                if (d > 9.3f) shade *= 0.55f; // outline
+                const float hl = std::sqrt((dx + 4.0f) * (dx + 4.0f) + (dy + 5.0f) * (dy + 5.0f));
+                if (hl < 3.2f && d <= 9.3f) shade += 0.38f * (1.0f - hl / 3.2f);
+                auto ch = [&](float v) { return static_cast<uint32_t>(std::max(0.0f, std::min(255.0f, v * shade))); };
+                px[y * ATLAS_CELL + x] = 0xFF000000u | (ch(cb) << 16) | (ch(cg) << 8) | ch(cr);
+            }
+    }
+
+    // Transparent pixels next to opaque ones take their colour so bilinear filtering doesn't dark-fringe.
+    static void Dilate(uint32_t* px)
+    {
+        uint32_t out[ATLAS_CELL * ATLAS_CELL];
+        std::memcpy(out, px, sizeof(out));
+        for (int y = 0; y < ATLAS_CELL; ++y)
+            for (int x = 0; x < ATLAS_CELL; ++x)
+            {
+                if ((px[y * ATLAS_CELL + x] >> 24) != 0) continue;
+                static const int dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
+                for (int k = 0; k < 4; ++k)
+                {
+                    int nx = x + dx[k], ny = y + dy[k];
+                    if (nx < 0 || ny < 0 || nx >= ATLAS_CELL || ny >= ATLAS_CELL) continue;
+                    uint32_t n = px[ny * ATLAS_CELL + nx];
+                    if ((n >> 24) != 0)
+                    {
+                        out[y * ATLAS_CELL + x] = n & 0x00FFFFFFu;
+                        break;
+                    }
+                }
+            }
+        std::memcpy(px, out, sizeof(out));
+    }
+
+    int CellFor(ItemId id)
+    {
+        if (!atlasTex) return -1;
+        if (id >= itemCell.size()) itemCell.resize(std::max<size_t>(static_cast<size_t>(id) + 1, Items::Count()), 0);
+        if (itemCell[id]) return itemCell[id] - 1;
+        if (nextCell >= ATLAS_COLS * ATLAS_COLS) return -1;
+        const int cell = nextCell++;
+        itemCell[id] = static_cast<uint16_t>(cell + 1);
+        const ItemDef& def = Items::Get(id);
+        uint32_t px[ATLAS_CELL * ATLAS_CELL] = {};
+        if (def.paintIcon) def.paintIcon(px, ATLAS_CELL);
+        else PaintBlob(px, def.iconColor);
+        Dilate(px);
+        D3D11_BOX box = {static_cast<UINT>((cell % ATLAS_COLS) * ATLAS_CELL), static_cast<UINT>((cell / ATLAS_COLS) * ATLAS_CELL), 0,
+                         static_cast<UINT>((cell % ATLAS_COLS + 1) * ATLAS_CELL), static_cast<UINT>((cell / ATLAS_COLS + 1) * ATLAS_CELL), 1};
+        dc->UpdateSubresource(atlasTex.Get(), 0, &box, px, ATLAS_CELL * 4, 0);
+        return cell;
+    }
+
+    void EmitItem(const UiCmd& c)
+    {
+        if (c.item == ITEM_NONE || c.w <= 0.0f) return;
+        const ItemDef& def = Items::Get(c.item);
+        const Col tint = Unpack(c.color);
+        const float size = c.w;
+        const float cx = c.x + size * 0.5f, cy = c.y + size * 0.5f;
+        if (def.flags & ITEMF_GLOWS)
+        {
+            Col g = Srgb(1.0f, 0.85f, 0.45f, 0.45f * tint.a);
+            SoftShadow(cx - size * 0.3f, cy - size * 0.3f, size * 0.6f, size * 0.6f, size * 0.3f, size * 0.22f, g);
+        }
+        const BlockId blk = def.iconBlock != BlockId::Air ? def.iconBlock : (def.paintIcon ? BlockId::Air : def.placesBlock);
+        if (blk != BlockId::Air)
+            BlockIcon(blk, cx, cy, size * 0.47f, tint);
+        else if (int cell = CellFor(c.item); cell >= 0)
+        {
+            const float u0 = static_cast<float>(cell % ATLAS_COLS) / ATLAS_COLS;
+            const float v0 = static_cast<float>(cell / ATLAS_COLS) / ATLAS_COLS;
+            Rect(c.x, c.y, size, size, tint, 4.0f, 0.0f, 0.0f, 0.0f, u0, v0, u0 + 1.0f / ATLAS_COLS,
+                 v0 + 1.0f / ATLAS_COLS);
+        }
+        if (c.count > 1)
+        {
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "%d", c.count);
+            const float scale = std::max(1.0f, size / 30.0f);
+            const float w = static_cast<float>(std::strlen(buf)) * 8.0f * scale;
+            EmitText(buf, static_cast<int>(std::strlen(buf)), c.x + size - w - 1.0f, c.y + size - 8.0f * scale - 1.0f, scale,
+                     0xFFFFFFFFu, 0xE0000000u, 0);
+        }
+    }
+
+    ImgEntry* GetImage(const UiImage* img)
+    {
+        if (!img || img->width <= 0 || img->height <= 0 ||
+            img->pixels.size() < static_cast<size_t>(img->width) * static_cast<size_t>(img->height))
+            return nullptr;
+        ImgEntry& e = images[img];
+        const bool fresh = !e.srv || e.w != img->width || e.h != img->height || e.uid != img->uid;
+        if (fresh)
+        {
+            e.tex.Reset();
+            e.srv.Reset();
+            D3D11_TEXTURE2D_DESC td = {};
+            td.Width = static_cast<UINT>(img->width);
+            td.Height = static_cast<UINT>(img->height);
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA sd = {img->pixels.data(), static_cast<UINT>(img->width * 4), 0};
+            if (FAILED(device->CreateTexture2D(&td, &sd, e.tex.GetAddressOf())) ||
+                FAILED(device->CreateShaderResourceView(e.tex.Get(), nullptr, e.srv.GetAddressOf())))
+            {
+                images.erase(img);
+                return nullptr;
+            }
+            e.w = img->width, e.h = img->height, e.uid = img->uid;
+        }
+        else if (e.version != img->version)
+            dc->UpdateSubresource(e.tex.Get(), 0, nullptr, img->pixels.data(), static_cast<UINT>(img->width * 4), 0);
+        e.version = img->version;
+        e.lastFrame = frameNo;
+        return &e;
+    }
+
+    void EmitImage(const UiCmd& c)
+    {
+        ImgEntry* e = GetImage(c.image);
+        if (!e || c.w <= 0.0f || c.h <= 0.0f) return;
+        if (boundImage != e->srv.Get())
+        {
+            Flush();
+            boundImage = e->srv.Get();
+            ID3D11ShaderResourceView* srv = boundImage;
+            dc->PSSetShaderResources(3, 1, &srv);
+        }
+        const float cx = c.x + c.w * 0.5f, cy = c.y + c.h * 0.5f;
+        const float co = std::cos(c.angle), si = std::sin(c.angle);
+        const float ox[4] = {-c.w * 0.5f, c.w * 0.5f, c.w * 0.5f, -c.w * 0.5f};
+        const float oy[4] = {-c.h * 0.5f, -c.h * 0.5f, c.h * 0.5f, c.h * 0.5f};
+        float px[4], py[4];
+        for (int i = 0; i < 4; ++i)
+        {
+            px[i] = cx + ox[i] * co - oy[i] * si;
+            py[i] = cy + ox[i] * si + oy[i] * co;
+        }
+        const float u[4] = {c.u0, c.u1, c.u1, c.u0}, v[4] = {c.v0, c.v0, c.v1, c.v1};
+        Quad(px, py, u, v, Unpack(c.color), 5.0f, 0.0f, std::min(c.radius, std::min(c.w, c.h) * 0.5f), 0.0f, c.w, c.h);
+    }
+
+    void PushClip(const UiCmd& c)
+    {
+        Flush();
+        SetupPipeline();
+        D3D11_RECT r = {static_cast<LONG>(std::floor(c.x)), static_cast<LONG>(std::floor(c.y)),
+                        static_cast<LONG>(std::ceil(c.x + c.w)), static_cast<LONG>(std::ceil(c.y + c.h))};
+        r.left = std::max<LONG>(r.left, 0), r.top = std::max<LONG>(r.top, 0);
+        r.right = std::min<LONG>(r.right, static_cast<LONG>(W)), r.bottom = std::min<LONG>(r.bottom, static_cast<LONG>(H));
+        if (!clips.empty())
+        {
+            const D3D11_RECT& p = clips.back();
+            r.left = std::max(r.left, p.left), r.top = std::max(r.top, p.top);
+            r.right = std::min(r.right, p.right), r.bottom = std::min(r.bottom, p.bottom);
+        }
+        if (r.right < r.left) r.right = r.left;
+        if (r.bottom < r.top) r.bottom = r.top;
+        clips.push_back(r);
+        ApplyScissor();
+    }
+
+    void PopClip()
+    {
+        if (clips.empty()) return;
+        Flush();
+        clips.pop_back();
+        SetupPipeline();
+        ApplyScissor();
+    }
+
+    void EmitUi(const UiDrawList& ui)
+    {
+        for (const UiCmd& c : ui.cmds)
+        {
+            switch (c.type)
+            {
+            case UiCmdType::Rect: EmitRect(c); break;
+            case UiCmdType::Shadow: EmitShadow(c); break;
+            case UiCmdType::Text:
+                if (c.textOffset + c.textLength <= ui.text.size())
+                    EmitText(ui.text.data() + c.textOffset, static_cast<int>(c.textLength), c.x, c.y, c.scale, c.color,
+                             c.color2, c.align);
+                break;
+            case UiCmdType::ItemIcon: EmitItem(c); break;
+            case UiCmdType::Image: EmitImage(c); break;
+            case UiCmdType::PushClip: PushClip(c); break;
+            case UiCmdType::PopClip: PopClip(); break;
+            }
         }
     }
 
@@ -295,9 +649,65 @@ struct HudRenderer::Impl
 HudRenderer::HudRenderer() : m(std::make_unique<Impl>()) {}
 HudRenderer::~HudRenderer() = default;
 
+void HudRenderer::Impl::SetupPipeline()
+{
+    if (pipelineSet) return;
+    pipelineSet = true;
+
+    D3D11_MAPPED_SUBRESOURCE map;
+    if (SUCCEEDED(dc->Map(cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map)))
+    {
+        HudCBData cbd = {W, H, 0, 0};
+        std::memcpy(map.pData, &cbd, sizeof(cbd));
+        dc->Unmap(cb.Get(), 0);
+    }
+
+    D3D11_VIEWPORT vp = {0, 0, W, H, 0, 1};
+    dc->RSSetViewports(1, &vp);
+    dc->RSSetState(raster.Get());
+    ApplyScissor();
+    dc->OMSetRenderTargets(1, &rtv, nullptr);
+    const float bf[4] = {0, 0, 0, 0};
+    dc->OMSetBlendState(blend.Get(), bf, 0xFFFFFFFF);
+    dc->OMSetDepthStencilState(depth.Get(), 0);
+
+    UINT stride = sizeof(Vtx), offset = 0;
+    ID3D11Buffer* vbs[1] = {vb.Get()};
+    dc->IASetVertexBuffers(0, 1, vbs, &stride, &offset);
+    dc->IASetInputLayout(layout.Get());
+    dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    dc->VSSetShader(vs.Get(), nullptr, 0);
+    dc->HSSetShader(nullptr, nullptr, 0);
+    dc->DSSetShader(nullptr, nullptr, 0);
+    dc->GSSetShader(nullptr, nullptr, 0);
+    dc->PSSetShader(ps.Get(), nullptr, 0);
+    ID3D11Buffer* cbs[1] = {cb.Get()};
+    dc->VSSetConstantBuffers(1, 1, cbs);
+    ID3D11ShaderResourceView* srvs[4] = {blockTex, fontSrv.Get(), atlasSrv.Get(), boundImage};
+    dc->PSSetShaderResources(0, 4, srvs);
+    ID3D11SamplerState* smp[2] = {sampler.Get(), linear.Get()};
+    dc->PSSetSamplers(5, 2, smp);
+}
+
+void HudRenderer::Impl::Flush()
+{
+    if (verts.empty() || !dc) return;
+    SetupPipeline();
+    D3D11_MAPPED_SUBRESOURCE map;
+    if (SUCCEEDED(dc->Map(vb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map)))
+    {
+        std::memcpy(map.pData, verts.data(), verts.size() * sizeof(Vtx));
+        dc->Unmap(vb.Get(), 0);
+        dc->Draw(static_cast<UINT>(verts.size()), 0);
+    }
+    verts.clear();
+}
+
 bool HudRenderer::Init(ID3D11Device* device, ID3D11ShaderResourceView* blockTextures)
 {
     m->blockTex = blockTextures;
+    m->device = device;
     m->verts.reserve(MAX_VERTS);
 
     if (!m->CompileShaders(device)) return false;
@@ -343,6 +753,18 @@ bool HudRenderer::Init(ID3D11Device* device, ID3D11ShaderResourceView* blockText
     ss.ComparisonFunc = D3D11_COMPARISON_NEVER;
     if (FAILED(device->CreateSamplerState(&ss, m->sampler.ReleaseAndGetAddressOf()))) return false;
 
+    ss.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    if (FAILED(device->CreateSamplerState(&ss, m->linear.ReleaseAndGetAddressOf()))) return false;
+
+    // Item sprite atlas (sRGB), painted cell by cell on first use.
+    td.Width = ATLAS_SIZE;
+    td.Height = ATLAS_SIZE;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    if (FAILED(device->CreateTexture2D(&td, nullptr, m->atlasTex.ReleaseAndGetAddressOf())) ||
+        FAILED(device->CreateShaderResourceView(m->atlasTex.Get(), nullptr, m->atlasSrv.ReleaseAndGetAddressOf())))
+        LogError("HUD: item sprite atlas unavailable");
+
     D3D11_BLEND_DESC bld = {};
     bld.RenderTarget[0].BlendEnable = TRUE;
     bld.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
@@ -358,6 +780,7 @@ bool HudRenderer::Init(ID3D11Device* device, ID3D11ShaderResourceView* blockText
     rd.FillMode = D3D11_FILL_SOLID;
     rd.CullMode = D3D11_CULL_NONE;
     rd.DepthClipEnable = TRUE;
+    rd.ScissorEnable = TRUE; // UiDrawList clip rects
     if (FAILED(device->CreateRasterizerState(&rd, m->raster.ReleaseAndGetAddressOf()))) return false;
 
     D3D11_DEPTH_STENCIL_DESC dd = {};
@@ -379,6 +802,13 @@ void HudRenderer::Shutdown()
     m->cb.Reset();
     m->fontSrv.Reset();
     m->sampler.Reset();
+    m->linear.Reset();
+    m->atlasSrv.Reset();
+    m->atlasTex.Reset();
+    m->images.clear();
+    m->itemCell.clear();
+    m->nextCell = 0;
+    m->device = nullptr;
     m->blend.Reset();
     m->raster.Reset();
     m->depth.Reset();
@@ -387,7 +817,7 @@ void HudRenderer::Shutdown()
 }
 
 void HudRenderer::Render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* backBuffer, int width, int height,
-                         const HudData& hudIn, const UiDrawList* /*ui: drawn by the UI work item*/)
+                         const HudData& hudIn, const UiDrawList* ui)
 {
     Impl& s = *m;
     if (!s.shadersOk || !s.vb || width <= 0 || height <= 0) return;
@@ -401,6 +831,14 @@ void HudRenderer::Render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* backB
 
     const float W = static_cast<float>(width), H = static_cast<float>(height);
     s.verts.clear();
+    s.dc = ctx;
+    s.rtv = backBuffer;
+    s.W = W, s.H = H;
+    s.pipelineSet = false;
+    s.boundImage = nullptr;
+    s.clips.clear();
+    ++s.frameNo;
+    const bool hideHotbar = ui && ui->replacesHotbar; // the HUD system draws its own
 
     // ---- change tracking ---------------------------------------------------------------------------------
     int slot = std::max(0, std::min(8, hud.hotbarSlot));
@@ -413,7 +851,9 @@ void HudRenderer::Render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* backB
     }
     float sinceChange = hud.time - s.changeTime;
 
-    // ---- hotbar ------------------------------------------------------------------------------------------
+    // ---- legacy block hotbar (hidden once the HUD system draws the real one) -----------------------------
+    if (!hideHotbar)
+    {
     const float S = std::max(24.0f, std::round(H / 18.0f)); // slot size
     const float u = S / 50.0f;                              // UI unit
     const float gap = 4.0f * u;
@@ -481,6 +921,11 @@ void HudRenderer::Render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* backB
         s.TextShadowed(tx, ty, name, ts, Srgb(1.0f, 1.0f, 1.0f, fade));
     }
 
+    }
+
+    // ---- game UI -------------------------------------------------------------------------------------------
+    if (ui) s.EmitUi(*ui);
+
     // ---- F3 debug overlay ----------------------------------------------------------------------------------
     if (hud.showDebug)
     {
@@ -526,51 +971,18 @@ void HudRenderer::Render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* backB
         line(dim, "Seed: %u", hud.seed);
     }
 
-    if (s.verts.empty()) return;
+    s.Flush();
+    if (!s.pipelineSet) return;
 
-    // ---- upload + draw ------------------------------------------------------------------------------------
-    D3D11_MAPPED_SUBRESOURCE map;
-    if (FAILED(ctx->Map(s.vb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) return;
-    std::memcpy(map.pData, s.verts.data(), s.verts.size() * sizeof(Vtx));
-    ctx->Unmap(s.vb.Get(), 0);
-
-    if (SUCCEEDED(ctx->Map(s.cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map)))
-    {
-        HudCBData cbd = {W, H, 0, 0};
-        std::memcpy(map.pData, &cbd, sizeof(cbd));
-        ctx->Unmap(s.cb.Get(), 0);
-    }
-
-    D3D11_VIEWPORT vp = {0, 0, W, H, 0, 1};
-    ctx->RSSetViewports(1, &vp);
-    ctx->RSSetState(s.raster.Get());
-    ctx->OMSetRenderTargets(1, &backBuffer, nullptr);
-    const float bf[4] = {0, 0, 0, 0};
-    ctx->OMSetBlendState(s.blend.Get(), bf, 0xFFFFFFFF);
-    ctx->OMSetDepthStencilState(s.depth.Get(), 0);
-
+    ID3D11ShaderResourceView* nullSrvs[4] = {nullptr, nullptr, nullptr, nullptr};
+    ctx->PSSetShaderResources(0, 4, nullSrvs);
     UINT stride = sizeof(Vtx), offset = 0;
-    ID3D11Buffer* vbs[1] = {s.vb.Get()};
-    ctx->IASetVertexBuffers(0, 1, vbs, &stride, &offset);
-    ctx->IASetInputLayout(s.layout.Get());
-    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-
-    ctx->VSSetShader(s.vs.Get(), nullptr, 0);
-    ctx->HSSetShader(nullptr, nullptr, 0);
-    ctx->DSSetShader(nullptr, nullptr, 0);
-    ctx->GSSetShader(nullptr, nullptr, 0);
-    ctx->PSSetShader(s.ps.Get(), nullptr, 0);
-    ID3D11Buffer* cbs[1] = {s.cb.Get()};
-    ctx->VSSetConstantBuffers(1, 1, cbs);
-    ID3D11ShaderResourceView* srvs[2] = {s.blockTex, s.fontSrv.Get()};
-    ctx->PSSetShaderResources(0, 2, srvs);
-    ID3D11SamplerState* smp[1] = {s.sampler.Get()};
-    ctx->PSSetSamplers(5, 1, smp);
-
-    ctx->Draw(static_cast<UINT>(s.verts.size()), 0);
-
-    ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
-    ctx->PSSetShaderResources(0, 2, nullSrvs);
     ID3D11Buffer* nullVb[1] = {nullptr};
     ctx->IASetVertexBuffers(0, 1, nullVb, &stride, &offset);
+    s.boundImage = nullptr;
+    s.dc = nullptr;
+
+    // Free textures of images that stopped being drawn (closed screens).
+    for (auto it = s.images.begin(); it != s.images.end();)
+        it = (s.frameNo - it->second.lastFrame > static_cast<uint32_t>(IMAGE_EVICT_FRAMES)) ? s.images.erase(it) : std::next(it);
 }

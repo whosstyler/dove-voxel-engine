@@ -21,9 +21,10 @@ public:
     // hdrScene: R16G16B16A16_FLOAT final scene colour. depth: R32_FLOAT view of the scene depth buffer
     // (includes water). backBuffer: sRGB-encoded output target (R8G8B8A8_UNORM_SRGB view), size = width x height.
     // shadowMaps: the 4-cascade R32 Texture2DArray (compare with gShadowSampler, matrices in FrameCB), or null
-    // when the sun/moon is below the horizon (no shadows this frame).
+    // when the sun/moon is below the horizon (no shadows this frame). pointLights: the Renderer bound point
+    // lights (LightsCB, b3) this frame; their glow in the air runs in the volumetric pass even without shadows.
     void Apply(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* hdrScene, ID3D11ShaderResourceView* depth,
-               ID3D11RenderTargetView* backBuffer, ID3D11ShaderResourceView* shadowMaps);
+               ID3D11RenderTargetView* backBuffer, ID3D11ShaderResourceView* shadowMaps, bool pointLights = false);
     void Shutdown();
 
 private:

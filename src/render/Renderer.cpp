@@ -1,5 +1,6 @@
 // DirectX 11 renderer: device / swap chain, render targets, per-frame constants, cascaded shadows,
-// terrain, water, particles, selection outline, and the hand-off to SkyRenderer / PostProcess.
+// terrain, boxes (BoxRenderer), water, rain / snow, particles, selection outline, point lights, dimension
+// lighting, and the hand-off to SkyRenderer / PostProcess.
 #include "render/Renderer.h"
 
 #include <d3d11.h>
@@ -13,6 +14,7 @@
 #include <utility>
 
 #include "core/Log.h"
+#include "render/BoxRenderer.h"
 #include "render/ChunkRenderer.h"
 #include "render/FrameConstants.h"
 #include "render/PostProcess.h"
@@ -45,6 +47,81 @@ constexpr float HEIGHT_MAP_RANGE = static_cast<float>(CHUNK_HEIGHT + 72);
 // Rain instance counts at full intensity (shaders/rain.hlsl); scaled by gWeather.x.
 constexpr float RAIN_DROPS = 14000.0f;
 constexpr float RAIN_SPLASHES = 1400.0f;
+// Snow flakes at full snowfall (VSSnow in shaders/rain.hlsl); scaled by gEnv2.x.
+constexpr float SNOW_FLAKES = 9000.0f;
+
+// Self-lit block texture layers: the ONE list of glowing textures. The terrain shader (and boxes using these
+// layers) adds their own light on top of the lit colour, so they glow, breathe softly and feed the bloom.
+// Append new emissive TextureIds here (crystals, lava, lanterns, ...); BuildShaderSet turns the list into the
+// EMISSIVE_MASK_0..7 bit mask read by IsEmissiveLayer() in shaders/common.hlsli.
+const TextureId EMISSIVE_TEXTURES[] = {
+    TextureId::Glowstone,
+    TextureId::GlowMushroom,
+    // Underworld layers (dark bases on purpose: only veins / cores glow)
+    TextureId::CrystalCyan,
+    TextureId::CrystalViolet,
+    TextureId::CrystalPink,
+    TextureId::CrystalShard,
+    TextureId::GlowMoss,
+    TextureId::GlowVines,
+    TextureId::GlowFlower,
+    TextureId::GlowCapBlue,
+    TextureId::GlowCapPink,
+    TextureId::RuneStone,
+    TextureId::Lava,
+    TextureId::MagmaRock,
+    TextureId::EmberVentTop,
+    TextureId::NebulaCrystal,
+    TextureId::DreamLeaves,
+    TextureId::DreamFlower,
+    TextureId::RiftStone,
+    // Surface landmarks / villages
+    TextureId::GlowWorms,
+    TextureId::Lantern,
+    TextureId::PaperLantern,
+    TextureId::SpireCrystal,
+};
+
+// Lighting of the enclosed underground dimensions (no sun, moon or sky): the ambient that replaces sky light,
+// the colour of the void / fog, and the fog extinction per block.
+struct DimensionPalette
+{
+    Vec3 ambient;
+    Vec3 fog;
+    float density;
+};
+bool UndergroundPalette(Dimension d, DimensionPalette& out)
+{
+    switch (d)
+    {
+    case Dimension::Crystal: // cool cyan / violet caverns
+        out = {Vec3(0.060f, 0.080f, 0.135f), Vec3(0.035f, 0.050f, 0.090f), 0.018f};
+        return true;
+    case Dimension::LostJungle: // teal-green, damp and overgrown
+        out = {Vec3(0.040f, 0.090f, 0.070f), Vec3(0.020f, 0.060f, 0.050f), 0.022f};
+        return true;
+    case Dimension::Magma: // deep red-orange, a bright glowing haze
+        out = {Vec3(0.120f, 0.050f, 0.025f), Vec3(0.220f, 0.070f, 0.024f), 0.015f};
+        return true;
+    case Dimension::Dream: // deep indigo / violet under a starfield
+        out = {Vec3(0.070f, 0.050f, 0.130f), Vec3(0.030f, 0.020f, 0.070f), 0.010f};
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Mist tint (rgb) and dust haze (w) of the region at the camera; neutral = (1, 1, 1, 0).
+XMFLOAT4 RegionAtmosphere(Region r)
+{
+    switch (r)
+    {
+    case Region::Desert: return XMFLOAT4(1.14f, 1.0f, 0.78f, 0.6f);
+    case Region::Savanna: return XMFLOAT4(1.08f, 1.0f, 0.84f, 0.3f);
+    case Region::Swamp: return XMFLOAT4(0.86f, 1.0f, 0.86f, 0.0f);
+    default: return XMFLOAT4(1.0f, 1.0f, 1.0f, 0.0f);
+    }
+}
 
 // Mirrors `cbuffer PassCB : register(b1)` in shaders/chunk_common.hlsli.
 struct PassConstants
@@ -89,9 +166,10 @@ struct DepthTarget
 
 struct ShaderSet
 {
-    ComPtr<ID3D11VertexShader> terrainVS, shadowVS, heightVS, waterVS, particleVS, selectionVS, blitVS, rainVS, splashVS;
+    ComPtr<ID3D11VertexShader> terrainVS, shadowVS, heightVS, waterVS, particleVS, selectionVS, blitVS, rainVS, splashVS,
+        snowVS, boxVS, boxViewVS, boxShadowVS;
     ComPtr<ID3D11PixelShader> terrainPS, terrainCutoutPS, shadowCutoutPS, waterPS, particlePS, selectionPS, blitPS,
-        rainPS, splashPS;
+        rainPS, splashPS, snowPS, boxPS, boxTranslucentPS, boxViewPS;
     ComPtr<ID3D11InputLayout> chunkLayout, particleLayout;
 };
 
@@ -102,17 +180,35 @@ bool BuildShaderSet(ID3D11Device* device, ShaderSet& out)
     const std::string shadowSize = std::to_string(SHADOW_MAP_SIZE);
     const std::string slopeRange = std::to_string(WATER_NOISE_SLOPE_RANGE);
     auto tex = [](TextureId t) { return std::to_string(static_cast<int>(t)); };
-    const std::string texGlow = tex(TextureId::Glowstone), texIce = tex(TextureId::Ice), texSnow = tex(TextureId::Snow),
-                      texSand = tex(TextureId::Sand), texGlowMushroom = tex(TextureId::GlowMushroom);
+    const std::string texIce = tex(TextureId::Ice), texSnow = tex(TextureId::Snow), texSand = tex(TextureId::Sand),
+                      texSpruce = tex(TextureId::SpruceLeaves);
+
+    // EMISSIVE_TEXTURES -> 256-bit mask (8 x uint) for IsEmissiveLayer()
+    uint32_t emissiveMask[8] = {};
+    for (TextureId t : EMISSIVE_TEXTURES)
+    {
+        const unsigned layer = static_cast<unsigned>(t);
+        emissiveMask[layer >> 5] |= 1u << (layer & 31u);
+    }
+    static const char* const MASK_NAMES[8] = {"EMISSIVE_MASK_0", "EMISSIVE_MASK_1", "EMISSIVE_MASK_2", "EMISSIVE_MASK_3",
+                                              "EMISSIVE_MASK_4", "EMISSIVE_MASK_5", "EMISSIVE_MASK_6", "EMISSIVE_MASK_7"};
+    std::string maskValues[8];
+    for (int i = 0; i < 8; ++i) maskValues[i] = std::to_string(emissiveMask[i]) + "u";
 
     std::vector<D3D_SHADER_MACRO> base = {
         {"SHADOW_MAP_SIZE", shadowSize.c_str()}, {"WATER_NOISE_SLOPE_RANGE", slopeRange.c_str()},
-        {"TEX_GLOWSTONE", texGlow.c_str()},      {"TEX_ICE", texIce.c_str()},
-        {"TEX_SNOW", texSnow.c_str()},           {"TEX_SAND", texSand.c_str()},
-        {"TEX_GLOWMUSHROOM", texGlowMushroom.c_str()},
-        {nullptr, nullptr}};
-    std::vector<D3D_SHADER_MACRO> cutout = base;
-    cutout.insert(cutout.end() - 1, D3D_SHADER_MACRO{"CUTOUT", "1"});
+        {"TEX_ICE", texIce.c_str()},             {"TEX_SNOW", texSnow.c_str()},
+        {"TEX_SAND", texSand.c_str()},           {"TEX_SPRUCE_LEAVES", texSpruce.c_str()}};
+    for (int i = 0; i < 8; ++i) base.push_back(D3D_SHADER_MACRO{MASK_NAMES[i], maskValues[i].c_str()});
+    base.push_back(D3D_SHADER_MACRO{nullptr, nullptr});
+    auto variant = [&base](const char* name) {
+        std::vector<D3D_SHADER_MACRO> v = base;
+        v.insert(v.end() - 1, D3D_SHADER_MACRO{name, "1"});
+        return v;
+    };
+    const std::vector<D3D_SHADER_MACRO> cutout = variant("CUTOUT");
+    const std::vector<D3D_SHADER_MACRO> boxTranslucent = variant("BOX_TRANSLUCENT");
+    const std::vector<D3D_SHADER_MACRO> boxView = variant("BOX_VIEW");
     const D3D_SHADER_MACRO* d = base.data();
 
     ComPtr<ID3DBlob> terrainCode, particleCode;
@@ -127,6 +223,14 @@ bool BuildShaderSet(ID3D11Device* device, ShaderSet& out)
     ok = CreatePixelShader(device, L"rain.hlsl", "PSRain", out.rainPS.GetAddressOf(), d) && ok;
     ok = CreateVertexShader(device, L"rain.hlsl", "VSSplash", out.splashVS.GetAddressOf(), nullptr, d) && ok;
     ok = CreatePixelShader(device, L"rain.hlsl", "PSSplash", out.splashPS.GetAddressOf(), d) && ok;
+    ok = CreateVertexShader(device, L"rain.hlsl", "VSSnow", out.snowVS.GetAddressOf(), nullptr, d) && ok;
+    ok = CreatePixelShader(device, L"rain.hlsl", "PSSnow", out.snowPS.GetAddressOf(), d) && ok;
+    ok = CreateVertexShader(device, L"boxes.hlsl", "VSMain", out.boxVS.GetAddressOf(), nullptr, d) && ok;
+    ok = CreateVertexShader(device, L"boxes.hlsl", "VSShadow", out.boxShadowVS.GetAddressOf(), nullptr, d) && ok;
+    ok = CreatePixelShader(device, L"boxes.hlsl", "PSMain", out.boxPS.GetAddressOf(), d) && ok;
+    ok = CreatePixelShader(device, L"boxes.hlsl", "PSMain", out.boxTranslucentPS.GetAddressOf(), boxTranslucent.data()) && ok;
+    ok = CreateVertexShader(device, L"boxes.hlsl", "VSMain", out.boxViewVS.GetAddressOf(), nullptr, boxView.data()) && ok;
+    ok = CreatePixelShader(device, L"boxes.hlsl", "PSMain", out.boxViewPS.GetAddressOf(), boxView.data()) && ok;
     ok = CreateVertexShader(device, L"water.hlsl", "VSMain", out.waterVS.GetAddressOf(), nullptr, d) && ok;
     ok = CreatePixelShader(device, L"water.hlsl", "PSMain", out.waterPS.GetAddressOf(), d) && ok;
     ok = CreateVertexShader(device, L"particles.hlsl", "VSMain", out.particleVS.GetAddressOf(), particleCode.GetAddressOf(), d) && ok;
@@ -250,7 +354,7 @@ struct Renderer::Impl
     ComPtr<ID3D11ShaderResourceView> blockTextures;
     ComPtr<ID3D11ShaderResourceView> waterNoise;
     FoamMap foamMap;
-    ComPtr<ID3D11Buffer> frameCB, passCB;
+    ComPtr<ID3D11Buffer> frameCB, passCB, lightsCB;
     ComPtr<ID3D11Buffer> particleVB;
     UINT particleCapacity = 0;
     std::vector<ParticleInstance> particleScratch;
@@ -264,6 +368,18 @@ struct Renderer::Impl
 
     ShaderSet shaders;
     ChunkRenderer chunks;
+    BoxRenderer boxes;
+    bool waterDrawn = false; // depthCopy holds this frame's pre-water depth
+
+    // ---- Point lights (b3) ----
+    LightConstants lights{};
+    std::vector<std::pair<float, uint32_t>> lightOrder;
+
+    // ---- Dimension / region atmosphere ----
+    bool underground = false;     // enclosed dimension: no sun, sky or clouds
+    XMFLOAT4 regionFog{1.0f, 1.0f, 1.0f, 0.0f}; // smoothed toward the region at the camera
+    float regionFogTime = -1.0f;
+
     bool impactsDirty = true;
     std::vector<const GpuChunk*> visible, casters;
 
@@ -551,6 +667,8 @@ struct Renderer::Impl
         ok = ok && SUCCEEDED(device->CreateBuffer(&cb, nullptr, frameCB.GetAddressOf()));
         cb.ByteWidth = sizeof(PassConstants);
         ok = ok && SUCCEEDED(device->CreateBuffer(&cb, nullptr, passCB.GetAddressOf()));
+        cb.ByteWidth = sizeof(LightConstants);
+        ok = ok && SUCCEEDED(device->CreateBuffer(&cb, nullptr, lightsCB.GetAddressOf()));
         if (!ok) LogError("Failed to create renderer pipeline states");
         return ok;
     }
@@ -632,9 +750,9 @@ struct Renderer::Impl
         const Vec3 sunTint = Lerp(Vec3(1.0f, 0.975f, 0.925f), Vec3(1.0f, 0.63f, 0.36f), warmth);
         // Overcast: same formula as SunCloudAttenuation() in common.hlsli.
         const float cloudAtten = 1.0f - 0.8f * SmoothStepF(0.45f, 1.0f, Clamp(f.cloudCover, 0.0f, 1.0f));
-        const Vec3 sunColor = sunTint * (2.7f * sunIntensity * cloudAtten);
-        const float moonIntensity = 0.2f * SmoothStepF(-0.04f, 0.12f, moonDir.y);
-        const float dayFactor = SmoothStepF(-0.12f, 0.18f, elev);
+        Vec3 sunColor = sunTint * (2.7f * sunIntensity * cloudAtten);
+        float moonIntensity = 0.2f * SmoothStepF(-0.04f, 0.12f, moonDir.y);
+        float dayFactor = SmoothStepF(-0.12f, 0.18f, elev);
 
         // Sky fill: strong enough that shadowed faces keep their colour (about a third of direct sun),
         // tinted blue but not so much that shade turns navy.
@@ -649,14 +767,45 @@ struct Renderer::Impl
         // Lightning: a cold blue-white flash lighting everything open to the sky (ambient is sky light).
         ambient = ambient + Vec3(0.62f, 0.70f, 0.95f) * (1.8f * Clamp(f.lightning, 0.0f, 1.0f));
 
+        // ---- Dimension: the enclosed layers have no sun, moon or sky, only their own ambient and haze ----
+        DimensionPalette pal{};
+        underground = UndergroundPalette(f.dimension, pal);
+        float sunStrength = sunIntensity * 2.7f * cloudAtten;
+        if (underground)
+        {
+            sunColor = Vec3(0.0f, 0.0f, 0.0f);
+            sunStrength = 0.0f;
+            moonIntensity = 0.0f;
+            ambient = pal.ambient;
+            dayFactor = 0.45f; // exposure key between day and night: dark places stay moody but readable
+            fc.dimAmbient = XMFLOAT4(pal.ambient.x, pal.ambient.y, pal.ambient.z, 1.0f);
+            fc.dimFog = XMFLOAT4(pal.fog.x, pal.fog.y, pal.fog.z, pal.density);
+        }
+        else
+        {
+            if (f.dimension == Dimension::Sky) ambient = ambient * 1.1f; // thin bright air above the clouds
+            fc.dimAmbient = XMFLOAT4(0.0f, 0.0f, 0.0f, 0.0f);
+            fc.dimFog = XMFLOAT4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        // Region mist tint / dust haze, eased over a few seconds as the camera crosses biome borders.
+        const XMFLOAT4 regionTarget = underground ? XMFLOAT4(1.0f, 1.0f, 1.0f, 0.0f) : RegionAtmosphere(f.region);
+        const float regionDt = regionFogTime < 0.0f ? 1e3f : Clamp(f.time - regionFogTime, 0.0f, 0.25f);
+        const float regionK = 1.0f - std::exp(-regionDt * 0.6f);
+        regionFogTime = f.time;
+        regionFog.x += (regionTarget.x - regionFog.x) * regionK;
+        regionFog.y += (regionTarget.y - regionFog.y) * regionK;
+        regionFog.z += (regionTarget.z - regionFog.z) * regionK;
+        regionFog.w += (regionTarget.w - regionFog.w) * regionK;
+        fc.regionFog = regionFog;
+
         fc.sunDir = XMFLOAT4(sunDir.x, sunDir.y, sunDir.z, elev);
-        fc.sunColor = XMFLOAT4(sunColor.x, sunColor.y, sunColor.z, sunIntensity * 2.7f * cloudAtten);
+        fc.sunColor = XMFLOAT4(sunColor.x, sunColor.y, sunColor.z, sunStrength);
         fc.moonDir = XMFLOAT4(moonDir.x, moonDir.y, moonDir.z, moonIntensity);
         fc.ambientColor = XMFLOAT4(ambient.x, ambient.y, ambient.z, 0.0f);
 
         // ---- Cascaded shadows from whichever body is above the horizon ----
         const Vec3 lightDir = elev >= 0.0f ? sunDir : moonDir;
-        shadowsEnabled = lightDir.y > 0.02f;
+        shadowsEnabled = lightDir.y > 0.02f && !underground;
         const float shadowFar = Clamp(static_cast<float>(f.renderDistanceChunks) * 16.0f, 160.0f, 320.0f);
         ShadowCascadeSetup cascades;
         ComputeShadowCascades(invView, f.fovY, aspect, NEAR_PLANE, shadowFar, lightDir, cascades);
@@ -698,7 +847,99 @@ struct Renderer::Impl
         }
     }
 
-    // b0 + samplers for VS/PS/CS, b1 for VS/PS. Called at frame start and after Sky/PostProcess.
+    // Nearest point lights (up to MAX_POINT_LIGHTS) whose sphere touches the view frustum, flicker applied,
+    // into LightsCB (b3).
+    void UploadLights(const std::vector<PointLight>* src, float time)
+    {
+        lights.count[0] = 0;
+        if (src && !src->empty())
+        {
+            const Vec3 eye(fc.cameraPos.x, fc.cameraPos.y, fc.cameraPos.z);
+            lightOrder.clear();
+            for (uint32_t i = 0; i < static_cast<uint32_t>(src->size()); ++i)
+            {
+                const PointLight& l = (*src)[i];
+                if (l.radius <= 0.0f) continue;
+                const Vec3 p(l.pos[0], l.pos[1], l.pos[2]);
+                const Vec3 r(l.radius, l.radius, l.radius);
+                if (!frustum.IntersectsAABB(p - r, p + r)) continue;
+                lightOrder.emplace_back(std::max(Length(p - eye) - l.radius, 0.0f), i);
+            }
+            const size_t n = std::min(lightOrder.size(), static_cast<size_t>(MAX_POINT_LIGHTS));
+            if (lightOrder.size() > n)
+                std::nth_element(lightOrder.begin(), lightOrder.begin() + static_cast<std::ptrdiff_t>(n), lightOrder.end(),
+                                 [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (size_t k = 0; k < n; ++k)
+            {
+                const PointLight& l = (*src)[lightOrder[k].second];
+                // fire-like flicker: three detuned sines with a phase from the light's position
+                float ph = std::sin(l.pos[0] * 12.9898f + l.pos[1] * 37.719f + l.pos[2] * 78.233f) * 43758.5453f;
+                ph = (ph - std::floor(ph)) * 6.2832f;
+                const float wobble = 0.5f + 0.5f * (0.5f * std::sin(time * 9.3f + ph) + 0.3f * std::sin(time * 23.1f + ph * 1.7f) +
+                                                    0.2f * std::sin(time * 4.7f + ph * 0.3f));
+                const float mult = 1.0f - Saturate(l.flicker) * 0.4f * wobble;
+                lights.posRadius[k] = XMFLOAT4(l.pos[0], l.pos[1], l.pos[2], l.radius);
+                lights.color[k] = XMFLOAT4(l.color[0] * mult, l.color[1] * mult, l.color[2] * mult, 0.0f);
+            }
+            lights.count[0] = static_cast<uint32_t>(n);
+        }
+        BinLightTiles();
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        if (SUCCEEDED(ctx->Map(lightsCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+        {
+            std::memcpy(mapped.pData, &lights, sizeof(lights));
+            ctx->Unmap(lightsCB.Get(), 0);
+        }
+    }
+
+    // Screen-tile light masks (LightsCB tiles, LightTileMask in shaders/common.hlsli): each light's sphere as a
+    // view-space box, its corners projected to a conservative screen rectangle; a light whose
+    // reach crosses the near plane covers every tile.
+    void BinLightTiles()
+    {
+        constexpr int TX = 16, TY = 9;
+        std::memset(lights.tiles, 0, sizeof(lights.tiles));
+        const XMMATRIX view = XMLoadFloat4x4(&fc.view), proj = XMLoadFloat4x4(&fc.proj);
+        const float zNear = fc.timeParams.z;
+        for (uint32_t k = 0; k < lights.count[0]; ++k)
+        {
+            const XMFLOAT4& pr = lights.posRadius[k];
+            const float reach = pr.w;
+            XMFLOAT3 c;
+            XMStoreFloat3(&c, XMVector3TransformCoord(XMVectorSet(pr.x, pr.y, pr.z, 1.0f), view));
+            int x0 = 0, y0 = 0, x1 = TX - 1, y1 = TY - 1;
+            if (c.z - reach > zNear)
+            {
+                float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
+                for (int corner = 0; corner < 8; ++corner)
+                {
+                    const XMVECTOR v = XMVectorSet(c.x + ((corner & 1) ? reach : -reach), c.y + ((corner & 2) ? reach : -reach),
+                                                   c.z + ((corner & 4) ? reach : -reach), 1.0f);
+                    XMFLOAT4 clip;
+                    XMStoreFloat4(&clip, XMVector4Transform(v, proj));
+                    const float x = clip.x / clip.w, y = clip.y / clip.w;
+                    minX = std::min(minX, x); maxX = std::max(maxX, x);
+                    minY = std::min(minY, y); maxY = std::max(maxY, y);
+                }
+                if (maxX < -1.0f || minX > 1.0f || maxY < -1.0f || minY > 1.0f) continue;
+                // ndc -> tile (screen y runs down)
+                x0 = std::clamp(static_cast<int>(std::floor((minX * 0.5f + 0.5f) * TX)), 0, TX - 1);
+                x1 = std::clamp(static_cast<int>(std::floor((maxX * 0.5f + 0.5f) * TX)), 0, TX - 1);
+                y0 = std::clamp(static_cast<int>(std::floor((0.5f - maxY * 0.5f) * TY)), 0, TY - 1);
+                y1 = std::clamp(static_cast<int>(std::floor((0.5f - minY * 0.5f) * TY)), 0, TY - 1);
+            }
+            const uint32_t bit = 1u << (k & 31u), word = k >> 5;
+            for (int ty = y0; ty <= y1; ++ty)
+                for (int tx = x0; tx <= x1; ++tx)
+                {
+                    const int t = ty * TX + tx;
+                    lights.tiles[t >> 1][(t & 1) * 2 + word] |= bit;
+                }
+        }
+    }
+
+    // b0 + samplers for VS/PS/CS, b1 for VS/PS, b3 (point lights) for VS/PS. Called at frame start and after
+    // Sky/PostProcess.
     void BindFrameResources()
     {
         ID3D11Buffer* cbs[2] = {frameCB.Get(), passCB.Get()};
@@ -706,6 +947,9 @@ struct Renderer::Impl
         for (int i = 0; i < 5; ++i) ss[i] = samplers[i].Get();
         ctx->VSSetConstantBuffers(0, 2, cbs);
         ctx->PSSetConstantBuffers(0, 2, cbs);
+        ID3D11Buffer* lcb = lightsCB.Get();
+        ctx->VSSetConstantBuffers(3, 1, &lcb);
+        ctx->PSSetConstantBuffers(3, 1, &lcb);
         ctx->CSSetConstantBuffers(0, 1, cbs);
         ctx->VSSetSamplers(0, 5, ss);
         ctx->PSSetSamplers(0, 5, ss);
@@ -816,7 +1060,20 @@ struct Renderer::Impl
             ctx->RSSetState(rsShadowNoCull.Get());
             ctx->PSSetShader(shaders.shadowCutoutPS.Get(), nullptr, 0);
             ChunkRenderer::Draw(ctx.Get(), casters, BUCKET_CUTOUT);
+
+            // boxes are closed solids like blocks: back faces only
+            if (boxes.Count(BoxRenderer::RANGE_CASTERS) > 0)
+            {
+                ctx->RSSetState(rsShadow.Get());
+                ctx->PSSetShader(nullptr, nullptr, 0);
+                ctx->VSSetShader(shaders.boxShadowVS.Get(), nullptr, 0);
+                boxes.Draw(ctx.Get(), BoxRenderer::RANGE_CASTERS);
+                ctx->VSSetShader(shaders.shadowVS.Get(), nullptr, 0);
+                ctx->IASetInputLayout(shaders.chunkLayout.Get());
+                ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            }
         }
+        boxes.Unbind(ctx.Get());
         ctx->OMSetRenderTargets(0, nullptr, nullptr);
     }
 
@@ -828,7 +1085,7 @@ struct Renderer::Impl
         ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
         SetViewport(static_cast<float>(width), static_cast<float>(height));
         ctx->OMSetRenderTargets(1, hdr.rtv.GetAddressOf(), nullptr);
-        sky.Render(ctx.Get());
+        sky.Render(ctx.Get(), !underground);
         BindFrameResources();
     }
 
@@ -854,13 +1111,70 @@ struct Renderer::Impl
         ctx->RSSetState(rsNoCull.Get()); // plants are single quads seen from both sides
         ctx->PSSetShader(shaders.terrainCutoutPS.Get(), nullptr, 0);
         ChunkRenderer::Draw(ctx.Get(), visible, BUCKET_CUTOUT);
+
+        // Opaque boxes with the same resources bound: before water, so it refracts and reflects them.
+        if (boxes.Count(BoxRenderer::RANGE_OPAQUE) > 0)
+        {
+            ctx->RSSetState(rsSolid.Get());
+            ctx->VSSetShader(shaders.boxVS.Get(), nullptr, 0);
+            ctx->PSSetShader(shaders.boxPS.Get(), nullptr, 0);
+            boxes.Draw(ctx.Get(), BoxRenderer::RANGE_OPAQUE);
+            boxes.Unbind(ctx.Get());
+        }
+    }
+
+    // Translucent boxes after water, back to front, premultiplied. No hardware depth test: the shader tests
+    // against the pre-water depth and tints what lies behind a water surface (jellyfish, ghosts, bubbles).
+    void RenderTranslucentBoxes()
+    {
+        if (boxes.Count(BoxRenderer::RANGE_TRANSLUCENT) == 0) return;
+        SetViewport(static_cast<float>(width), static_cast<float>(height));
+        ctx->OMSetRenderTargets(1, hdr.rtv.GetAddressOf(), nullptr);
+        ctx->OMSetDepthStencilState(dsOff.Get(), 0);
+        ctx->OMSetBlendState(bsPremul.Get(), nullptr, 0xffffffff);
+        ctx->RSSetState(rsSolid.Get());
+        ID3D11ShaderResourceView* preWater = waterDrawn ? depthCopy.srv.Get() : depth.srv.Get();
+        ID3D11ShaderResourceView* srvs[SRV_SLOTS] = {blockTextures.Get(), shadowSRV.Get(),      preWater,
+                                                     depth.srv.Get(),     waterNoise.Get(),     nullptr,
+                                                     occluderMap.srv.Get(), waterMap.srv.Get()};
+        ctx->PSSetShaderResources(0, SRV_SLOTS, srvs);
+        ctx->VSSetShader(shaders.boxVS.Get(), nullptr, 0);
+        ctx->PSSetShader(shaders.boxTranslucentPS.Get(), nullptr, 0);
+        boxes.Draw(ctx.Get(), BoxRenderer::RANGE_TRANSLUCENT);
+        boxes.Unbind(ctx.Get());
+        UnbindShaderResources();
+    }
+
+    // Held items (BOX_VIEW_SPACE): last, squeezed into the front 0.1% of the depth range so they never clip into
+    // walls, lit with the light at the camera.
+    void RenderViewBoxes()
+    {
+        if (boxes.Count(BoxRenderer::RANGE_VIEW) == 0) return;
+        const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 0.001f};
+        ctx->RSSetViewports(1, &vp);
+        ctx->OMSetRenderTargets(1, hdr.rtv.GetAddressOf(), depth.dsv.Get());
+        ctx->OMSetDepthStencilState(dsWrite.Get(), 0);
+        ctx->OMSetBlendState(bsOpaque.Get(), nullptr, 0xffffffff);
+        ctx->RSSetState(rsSolid.Get());
+        ID3D11ShaderResourceView* srvs[SRV_SLOTS] = {blockTextures.Get(), shadowSRV.Get(),  nullptr,
+                                                     nullptr,             waterNoise.Get(), nullptr,
+                                                     occluderMap.srv.Get(), waterMap.srv.Get()};
+        ctx->PSSetShaderResources(0, SRV_SLOTS, srvs);
+        ctx->VSSetShader(shaders.boxViewVS.Get(), nullptr, 0);
+        ctx->PSSetShader(shaders.boxViewPS.Get(), nullptr, 0);
+        boxes.Draw(ctx.Get(), BoxRenderer::RANGE_VIEW);
+        boxes.Unbind(ctx.Get());
+        UnbindShaderResources();
+        SetViewport(static_cast<float>(width), static_cast<float>(height));
     }
 
     void RenderWater()
     {
+        waterDrawn = false;
         bool anyWater = false;
         for (const GpuChunk* c : visible) anyWater = anyWater || c->parts[BUCKET_WATER].indexCount > 0;
         if (!anyWater) return;
+        waterDrawn = true;
 
         // Snapshot the scene without water for refraction, absorption and screen-space reflections.
         ctx->CopyResource(hdrCopy.tex.Get(), hdr.tex.Get());
@@ -891,13 +1205,15 @@ struct Renderer::Impl
         UnbindShaderResources();
     }
 
-    // Streaks and ground splashes (shaders/rain.hlsl), generated in the vertex shader from the instance id.
+    // Streaks and ground splashes, or snow flakes (shaders/rain.hlsl), generated in the vertex shader from the
+    // instance id.
     void RenderRain()
     {
-        const float rain = fc.weather.x;
-        if (rain < 0.005f) return;
-        const UINT drops = static_cast<UINT>(RAIN_DROPS * rain);
-        const UINT splashes = static_cast<UINT>(RAIN_SPLASHES * rain);
+        const float rain = fc.weather.x, snow = fc.env2.x;
+        if (rain < 0.005f && snow < 0.005f) return;
+        const UINT drops = rain < 0.005f ? 0u : static_cast<UINT>(RAIN_DROPS * rain);
+        const UINT splashes = rain < 0.005f ? 0u : static_cast<UINT>(RAIN_SPLASHES * rain);
+        const UINT flakes = snow < 0.005f ? 0u : static_cast<UINT>(SNOW_FLAKES * snow);
 
         SetViewport(static_cast<float>(width), static_cast<float>(height));
         ctx->OMSetRenderTargets(1, hdr.rtv.GetAddressOf(), depth.dsvReadOnly.Get());
@@ -909,9 +1225,18 @@ struct Renderer::Impl
         ID3D11ShaderResourceView* maps[2] = {occluderMap.srv.Get(), waterMap.srv.Get()};
         ctx->VSSetShaderResources(6, 2, maps);
 
-        ctx->VSSetShader(shaders.rainVS.Get(), nullptr, 0);
-        ctx->PSSetShader(shaders.rainPS.Get(), nullptr, 0);
-        ctx->DrawInstanced(4, drops, 0, 0);
+        if (drops > 0)
+        {
+            ctx->VSSetShader(shaders.rainVS.Get(), nullptr, 0);
+            ctx->PSSetShader(shaders.rainPS.Get(), nullptr, 0);
+            ctx->DrawInstanced(4, drops, 0, 0);
+        }
+        if (flakes > 0)
+        {
+            ctx->VSSetShader(shaders.snowVS.Get(), nullptr, 0);
+            ctx->PSSetShader(shaders.snowPS.Get(), nullptr, 0);
+            ctx->DrawInstanced(4, flakes, 0, 0);
+        }
         if (splashes > 0)
         {
             ctx->VSSetShader(shaders.splashVS.Get(), nullptr, 0);
@@ -1001,7 +1326,7 @@ struct Renderer::Impl
         if (!internalTonemap)
         {
             post.Apply(ctx.Get(), hdr.srv.Get(), depth.srv.Get(), backBufferRTV.Get(),
-                       shadowsEnabled ? shadowSRV.Get() : nullptr);
+                       shadowsEnabled ? shadowSRV.Get() : nullptr, lights.count[0] > 0);
             BindFrameResources();
             return;
         }
@@ -1091,6 +1416,7 @@ bool Renderer::Init(HWND hwnd, int width, int height)
     m->internalTonemap = !m->postReady || std::getenv("VOXEL_NO_POST") != nullptr;
     if (!m->postReady) LogError("PostProcess failed to initialise; using the internal tonemap");
     else if (m->internalTonemap) LogInfo("VOXEL_NO_POST set: using the internal tonemap");
+    if (!m->boxes.Init(m->device.Get())) LogError("Box renderer failed to initialise; entities will not be drawn");
     m->hudReady = m->hud.Init(m->device.Get(), m->blockTextures.Get());
     if (!m->hudReady) LogError("HUD failed to initialise; no HUD will be drawn");
 
@@ -1106,6 +1432,7 @@ void Renderer::Shutdown()
     m->sky.Shutdown();
     m->post.Shutdown();
     m->hud.Shutdown();
+    m->boxes.Shutdown();
     m->chunks.Clear();
     m = std::make_unique<Impl>();
 }
@@ -1167,6 +1494,8 @@ void Renderer::RenderFrame(const FrameParams& frame, const std::vector<Particle>
     if (!r.device || !r.backBufferRTV || !r.hdr.rtv) return;
 
     r.UpdateFrameConstants(frame);
+    r.UploadLights(frame.lights, frame.time);
+    r.boxes.Prepare(r.device.Get(), r.ctx.Get(), frame.boxes, frame.eye);
     r.foamMap.Update(r.ctx.Get(), r.chunks, frame.eye, r.impactsDirty);
     r.impactsDirty = false;
     r.pass.foamMap = XMFLOAT4(r.foamMap.OriginX(), r.foamMap.OriginZ(), 1.0f / FoamMap::SIZE, 0.0f);
@@ -1183,9 +1512,11 @@ void Renderer::RenderFrame(const FrameParams& frame, const std::vector<Particle>
     r.RenderSkyAndClear();
     r.RenderTerrain();
     r.RenderWater();
+    r.RenderTranslucentBoxes();
     r.RenderRain();
     r.RenderParticles(particles);
     r.RenderSelection();
+    r.RenderViewBoxes();
     r.Composite();
     if (r.hudReady && frame.hud.visible)
     {

@@ -5,9 +5,13 @@
 #include <cstdint>
 #include <memory>
 
+#include "audio/AudioBeds.h"
+#include "audio/AudioCues.h"
+#include "audio/AudioDsp.h"
+#include "audio/AudioMusic.h"
+
 namespace audio
 {
-constexpr int SAMPLE_RATE = 44100;
 
 enum class Material : uint8_t
 {
@@ -20,6 +24,8 @@ enum class Material : uint8_t
     Wood,
     Water,
     Glass,
+    Leaves,
+    Mud,
     Count
 };
 
@@ -61,6 +67,10 @@ struct SynthParams
     float underwater = 0.0f;  // 0..1 (low-passes everything, adds a drone)
     float reverb = 1.0f;      // reverb return scale (0 under water)
     float master = 1.0f;      // includes mute
+    float sfxVolume = 1.0f;   // user volume of effects + ambience (music has its own)
+    float duck = 1.0f;        // temporary ambience duck (menus)
+    BedParams beds;           // region ambience beds / events
+    MusicParams music;
 };
 
 struct SynthStats
@@ -77,6 +87,11 @@ public:
     void PlaySfx(const SfxEvent& e);
     // delay in seconds until the rumble starts, distance01 0 = overhead .. 1 = far away, strength 0..1.
     void PlayThunder(float delay, float distance01, float strength);
+    void PlayCue(const CuePlay& p);
+    void SeedMusic(uint32_t seed, float initialGap);
+    int CurrentMusicTheme() const;     // theme of the piece playing now (MT_NONE in a gap)
+    uint32_t MusicPieces() const; // pieces started so far
+    int ActiveCues() const;
     // Fills `frames` stereo frames (interleaved L,R) with the mix.
     void Render(float* out, int frames);
     const SynthStats& Stats() const { return m_stats; }

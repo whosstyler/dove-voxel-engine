@@ -6,6 +6,8 @@
 //                         and the camera moves through it. Drops below the occluder / water height maps are
 //                         culled: no rain indoors, in caves or under trees. Slanted by the wind.
 //   VSSplash / PSSplash - short-lived crowns on the topmost surface of random columns around the camera.
+//   VSSnow / PSSnow     - snowfall (gEnv2.x): soft round flakes drifting down slowly in the same kind of nested
+//                         boxes, carried sideways by the wind and fluttering on their own little loops.
 // Lit by the (overcast-dimmed, lightning-flashed) sky ambient, the sun glinting through drops, the moon.
 #include "weather.hlsli"
 
@@ -97,6 +99,62 @@ RainOut VSRain(uint vid : SV_VertexID, uint iid : SV_InstanceID)
 float4 PSRain(RainOut i) : SV_Target
 {
     float a = i.color.a * (1.0 - i.uv.x * i.uv.x) * sqrt(saturate(1.0 - i.uv.y * i.uv.y));
+    return float4(i.color.rgb * a, a);
+}
+
+// ---------------------------------------------------------------- snow
+static const float3 SNOW_BOX[3] = {float3(14.0, 12.0, 14.0), float3(30.0, 22.0, 30.0), float3(64.0, 36.0, 64.0)};
+
+RainOut VSSnow(uint vid : SV_VertexID, uint iid : SV_InstanceID)
+{
+    uint layer = iid % 3u;
+    float3 h = Hash3(iid ^ 0x2c1b3c6du);
+    float3 box = SNOW_BOX[layer];
+    float t = gCameraPos.w;
+    // slow fall (1-2 blocks/s), pushed sideways by the wind, more in a storm
+    float storm = smoothstep(0.85, 1.0, gWeather.z);
+    float drift = gWind.z * (1.2 + 3.0 * storm) * (0.8 + 0.2 * sin(t * 0.5 + h.x * 3.0));
+    float3 vel = float3(gWind.x * drift, -(1.0 + 0.9 * frac(h.x * 13.0 + h.z)), gWind.y * drift);
+    float3 cam = gCameraPos.xyz;
+    float3 rel = frac((h * box + vel * t - cam) / box) - 0.5;
+    float3 p = cam + rel * box;
+    // flutter: every flake rocks on its own small loop
+    float ph = h.y * 6.2832, f = 0.9 + 1.3 * h.z;
+    p += float3(sin(t * f + ph), 0.0, cos(t * f * 0.83 + ph * 1.7)) * (0.18 + 0.12 * h.x);
+
+    float3 edge = abs(rel) * 2.0;
+    float alpha = (1.0 - smoothstep(0.7, 1.0, max(edge.x, edge.z))) * (1.0 - smoothstep(0.6, 1.0, edge.y));
+    alpha *= smoothstep(0.35, 1.0, length(p - cam));
+    int2 texel;
+    if (HeightMapTexel(p.xz, texel))
+        alpha *= saturate((p.y - max(OccluderHeight(texel), WaterHeight(texel))) * 3.0);
+    if (alpha <= 0.001) return Culled();
+
+    float size = (0.035 + 0.03 * frac(h.z * 7.0 + h.x)) * (1.0 + 0.25 * layer);
+    float viewZ = max(mul(float4(p, 1.0), gView).z, 0.05);
+    float pixel = viewZ * 2.0 / (gProj[1][1] * gScreenSize.y);
+    float s = max(size, pixel * 1.5); // never below a pixel and a half: fade instead of sparkling
+    alpha *= saturate(size / s) * saturate(size / s);
+
+    // camera-facing square (world axes of the view: the columns of gView)
+    float3 right = float3(gView[0][0], gView[1][0], gView[2][0]);
+    float3 up = float3(gView[0][1], gView[1][1], gView[2][1]);
+    RainOut o;
+    o.uv = float2((vid & 1) ? 1.0 : -1.0, (vid & 2) ? -1.0 : 1.0);
+    float3 wp = p + (right * o.uv.x + up * o.uv.y) * s;
+    o.pos = mul(float4(wp, 1.0), gViewProj);
+    // white flakes scatter the light all around: ambient, a share of the sun and moon
+    float3 light = gAmbientColor.rgb * 1.1 + gSunColor.rgb * (0.3 * CloudShadow(p)) + MoonColor() * 0.6 + 0.006;
+    o.color = float4(ApplyFog(light * 0.95, p), alpha * 0.9);
+    o.life = 0.0;
+    return o;
+}
+
+float4 PSSnow(RainOut i) : SV_Target
+{
+    float r2 = dot(i.uv, i.uv);
+    float disc = saturate(1.0 - r2);
+    float a = i.color.a * disc * disc * (0.6 + 0.4 * saturate(1.0 - r2 * 3.0)); // a soft flake, a denser core
     return float4(i.color.rgb * a, a);
 }
 

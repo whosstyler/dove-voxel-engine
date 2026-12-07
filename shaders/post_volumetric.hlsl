@@ -3,6 +3,8 @@
 // resolution with interleaved-gradient jitter, then blurred with a depth-aware separable filter (PSBlur) and
 // upsampled bilaterally in post_tonemap.hlsl. Output: rgb radiance added to the scene before exposure.
 // Under water the same march draws shafts that fall from the rippling surface (caustic streaks).
+// Point lights (common.hlsli LightsCB) add a soft glow of lit air around them, integrated analytically along
+// the ray (no extra march steps); denser in fog, rain and the enclosed dimensions.
 #include "post_common.hlsli"
 #include "sky.hlsli"
 
@@ -10,7 +12,7 @@ Texture2D<float> gDepth : register(t0);
 Texture2DArray<float> gShadowMap : register(t1); // PSMarch only
 Texture2D<float4> gVolIn : register(t2);         // PSBlur only
 
-// PSMarch: gP0.x = frame index (jitter), gP0.y = strength
+// PSMarch: gP0.x = frame index (jitter), gP0.y = strength, gP0.z = 1 when shadow maps are bound (sun / moon up)
 // PSBlur:  gP0.xy = tap step in half-res uv, gP1.xy = half-res size
 
 #define VOL_STEPS 20
@@ -32,7 +34,7 @@ float VolDensity(float y)
 {
     float rain = gWeather.x;
     float wet = gWeather.y * (1.0 - rain);
-    float base = 0.0030 + 0.0060 * rain + 0.0040 * wet;
+    float base = 0.0030 + 0.0060 * rain + 0.0040 * wet + 0.005 * MistAmount();
     // Morning / evening: cooler, stiller air holds more haze - the hours of the most dramatic shafts.
     base *= 1.0 + 1.5 * (1.0 - smoothstep(0.1, 0.45, abs(gSunDir.y)));
     float above = max(y - gWind.w, 0.0);
@@ -47,23 +49,56 @@ float SurfaceStreaks(float2 q, float t)
     return pow(saturate(0.45 + 0.45 * s), 3.0);
 }
 
+// In-scattered light of the point lights along the ray ro + dir * s, s in [0, sceneDist]. The light's falloff
+// ~ 1 / (1 + d^2 / 4) integrates in closed form to atan differences; the segment is clipped to the radius.
+float3 PointLightScatter(float3 ro, float3 dir, float sceneDist)
+{
+    if (gLightCount.x == 0u) return 0.0;
+    uint2 mask = LightTileMask(ro + dir); // the tile this ray passes through
+    float dens = 0.012 * (1.0 + 2.0 * gEnv.w + 1.5 * gWeather.x) * (gDimAmbient.w > 0.5 ? 1.8 : 1.0);
+    if (gFogParams.w > 0.5) dens *= 2.5;
+    // In daylight the lit air of a lantern is lost against the sky-lit haze: keep only a faint hint.
+    if (gDimAmbient.w < 0.5) dens *= lerp(1.0, 0.12, smoothstep(-0.05, 0.25, gSunDir.y));
+    float3 sum = 0.0;
+    [loop] while ((mask.x | mask.y) != 0u)
+    {
+        uint k = NextLight(mask);
+        float4 pr = gLightPosRadius[k];
+        float3 oc = pr.xyz - ro;
+        float s0 = dot(oc, dir);            // closest approach along the ray
+        float h2 = max(dot(oc, oc) - s0 * s0, 0.0);
+        float r2 = pr.w * pr.w;
+        if (h2 >= r2) continue;
+        float hw = sqrt(r2 - h2);
+        float a = max(-hw, -s0), b = min(hw, sceneDist - s0); // ray segment inside the sphere, around s0
+        if (b <= a) continue;
+        float H = sqrt(4.0 + h2);
+        float integral = 4.0 * (atan(b / H) - atan(a / H)) / H;
+        // fade toward the radius so the glow has no visible edge
+        float edge = 1.0 - h2 / r2;
+        sum += gLightColor[k].rgb * (integral * edge * edge);
+    }
+    return sum * dens;
+}
+
 float4 PSMarch(PostVSOut i) : SV_Target
 {
-    bool sunUp = gSunDir.y >= 0.0;
-    float3 L = sunUp ? gSunDir.xyz : normalize(gMoonDir.xyz);
-    if (L.y <= 0.02) return 0.0;
-    float3 lightCol = sunUp ? gSunColor.rgb : float3(0.55, 0.68, 1.0) * gMoonDir.w * 1.5;
-
     float d = gDepth.SampleLevel(gPointClamp, i.uv, 0);
     float3 ro = gCameraPos.xyz;
     float3 far = ReconstructWorldPos(i.uv, min(d, 0.999999));
     float3 dir = normalize(far - ro);
     float sceneDist = d >= 0.99999 ? 1e6 : length(far - ro);
+    float3 points = PointLightScatter(ro, dir, min(sceneDist, 400.0));
+
+    bool sunUp = gSunDir.y >= 0.0;
+    float3 L = sunUp ? gSunDir.xyz : normalize(gMoonDir.xyz);
+    if (L.y <= 0.02 || gP0.z < 0.5) return float4(points, 1.0);
+    float3 lightCol = sunUp ? gSunColor.rgb : float3(0.55, 0.68, 1.0) * gMoonDir.w * 1.5;
     float fwd = dot(dir, gInvView[2].xyz); // view z per unit of ray length (cascade selection)
 
     bool uw = gFogParams.w > 0.5;
     float len = min(sceneDist, uw ? 72.0 : gCascadeSplits.w * 0.98);
-    if (len <= 0.5) return 0.0;
+    if (len <= 0.5) return float4(points, 1.0);
 
     float cosT = dot(dir, L);
     float phase;
@@ -113,7 +148,7 @@ float4 PSMarch(PostVSOut i) : SV_Target
         acc += T * dens * ds * vis * light;
         T *= exp(-dens * ds);
     }
-    return float4(acc * lightCol * tint * phase * gP0.y, 1.0);
+    return float4(acc * lightCol * tint * phase * gP0.y + points, 1.0);
 }
 
 // Depth-aware 7-tap Gaussian blur (one direction per pass).

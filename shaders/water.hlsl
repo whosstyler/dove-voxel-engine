@@ -56,10 +56,11 @@ float2 ScreenOffset(float3 dN, float scale)
     return mul(float4(dN, 0.0), gView).xy * float2(1.0, -1.0) * scale;
 }
 
-// Light entering the water body and scattered back toward the eye.
-float3 WaterBodyColor(float sunVis, float skyF)
+// Light entering the water body and scattered back toward the eye. points = point-light diffuse at the surface.
+float3 WaterBodyColor(float sunVis, float skyF, float3 points)
 {
-    float3 lightIn = ShadowLightColor() * saturate(ShadowLightDir().y) * sunVis * 0.6 + gAmbientColor.rgb * skyF;
+    float3 lightIn = ShadowLightColor() * saturate(ShadowLightDir().y) * sunVis * 0.6 +
+                     gAmbientColor.rgb * AmbientSkyFactor(skyF) + points * 0.8;
     return WATER_SCATTER * lightIn + 0.0015;
 }
 
@@ -218,6 +219,7 @@ float3 ShadeSurface(WaterPixel px)
     bool top = px.faceN.y > 0.5;
     float3 Ls = ShadowLightDir();
     float3 lightCol = ShadowLightColor();
+    float3 points = gLightCount.x > 0u ? PointLightDiffuse(px.wp, px.faceN, 0.3) : 0.0;
 
     float flowFoam = 0.0;
     float3 N = top ? SurfaceNormal(px.wp, px.dpx, px.dpy, px.flow, flowFoam) : SideNormal(px.wp, px.dpx, px.dpy, px.faceN);
@@ -242,10 +244,11 @@ float3 ShadeSurface(WaterPixel px)
     }
     float rThick = max(LinearDepth(rD) - px.viewZ, 0.0) * rayScale;
     float3 trans = exp(-WATER_ABSORPTION * rThick);
-    float3 refr = SampleScene(ruv) * trans + WaterBodyColor(px.sunVis, skyF) * (1.0 - trans);
+    float3 refr = SampleScene(ruv) * trans + WaterBodyColor(px.sunVis, skyF, points) * (1.0 - trans);
 
     // lit white water (foam, and the bubbles that make fast water milky)
-    float3 foamLit = 0.9 * (lightCol * saturate(dot(px.faceN, Ls) * 0.7 + 0.3) * px.sunVis + gAmbientColor.rgb * skyF + 0.01);
+    float3 foamLit = 0.9 * (lightCol * saturate(dot(px.faceN, Ls) * 0.7 + 0.3) * px.sunVis +
+                            gAmbientColor.rgb * AmbientSkyFactor(skyF) + points + 0.01);
     // fast flow is full of bubbles: a milky turquoise body instead of a clear view of the bed
     float aerated = top ? saturate(flowSpeed * 0.8 - 0.1) * 0.5 : 0.0;
     refr = lerp(refr, foamLit * float3(0.55, 0.8, 0.82) * 0.7, aerated);
@@ -271,6 +274,8 @@ float3 ShadeSurface(WaterPixel px)
     float spec = D_GGX(saturate(dot(N, H)), 0.03) * FresnelSchlick(ldh, 0.02) * saturate(dot(N, Ls)) /
                  max(4.0 * ldh * ldh, 0.05);
     color += lightCol * min(spec, 60.0) * px.sunVis;
+    // lantern / firefly reflections dancing on the ripples
+    [branch] if (gLightCount.x > 0u) color += PointLightSpecular(px.wp, N, px.V, 0.03);
 
     // ---- Foam: shoreline, waterfall impact zones, fast flow ----
     float2 fgx = px.dpx.xz, fgy = px.dpy.xz;
@@ -297,6 +302,7 @@ float3 ShadeFalling(WaterPixel px, float3 N)
     float skyF = px.sky * px.sky;
     float3 Ls = ShadowLightDir();
     float3 lightCol = ShadowLightColor();
+    float3 points = gLightCount.x > 0u ? PointLightDiffuse(px.wp, N, 0.5) : 0.0;
 
     bool alongX = abs(N.x) > 0.5;
     float3 tangent = alongX ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
@@ -327,13 +333,13 @@ float3 ShadeFalling(WaterPixel px, float3 N)
     float2 ruv = px.suv + ScreenOffset(sN - N, 0.04);
     if (LinearDepth(SceneDepthRaw(ruv)) < px.viewZ) ruv = px.suv;
     float3 trans = exp(-WATER_ABSORPTION * 1.5);
-    float3 water = SampleScene(ruv) * trans + WaterBodyColor(px.sunVis, skyF) * (1.0 - trans);
+    float3 water = SampleScene(ruv) * trans + WaterBodyColor(px.sunVis, skyF, points) * (1.0 - trans);
     float F = FresnelSchlick(saturate(dot(sN, px.V)), 0.02);
     water = lerp(water, GetSkyColor(reflect(-px.V, sN)) * lerp(0.04, 1.0, skyF), F);
 
     // aerated white water scatters light through itself: wrapped diffuse
     float wrap = saturate(dot(sN, Ls) * 0.5 + 0.5);
-    float3 foamLit = 0.92 * (lightCol * wrap * px.sunVis + gAmbientColor.rgb * skyF * 1.15 + 0.01);
+    float3 foamLit = 0.92 * (lightCol * wrap * px.sunVis + gAmbientColor.rgb * AmbientSkyFactor(skyF) * 1.15 + points + 0.01);
     float3 color = lerp(water, foamLit, foam);
 
     float3 H = normalize(px.V + Ls);
@@ -352,7 +358,7 @@ float3 ShadeFromBelow(WaterPixel px)
     float cosI = saturate(dot(px.V, N));
     const float ETA = 1.33;
     float sinT2 = ETA * ETA * (1.0 - cosI * cosI);
-    float3 body = WaterBodyColor(px.sunVis, skyF);
+    float3 body = WaterBodyColor(px.sunVis, skyF, gLightCount.x > 0u ? PointLightDiffuse(px.wp, -px.faceN, 0.5) : 0.0);
     if (sinT2 >= 1.0) return body; // total internal reflection
 
     float cosT = sqrt(1.0 - sinT2);

@@ -1,5 +1,6 @@
-// HUD: screen-space quads (rounded rects, soft shadows, block-texture icons, bitmap-font glyphs).
-// Vertex positions are in pixels; colours arrive already linear (the back buffer RTV is sRGB).
+// HUD / game UI: screen-space quads (rounded rects, soft shadows, block-texture icons, bitmap-font glyphs,
+// item sprites from an atlas, UI images). Vertex positions are in pixels; colours arrive already linear
+// (the back buffer RTV is sRGB).
 
 cbuffer HudCB : register(b1)
 {
@@ -9,7 +10,12 @@ cbuffer HudCB : register(b1)
 
 Texture2DArray<float4> gBlockTex : register(t0);
 Texture2D<float> gFont : register(t1);
+Texture2D<float4> gAtlas : register(t2); // item sprite atlas (sRGB view)
+Texture2D<float4> gImage : register(t3); // UiImage (sRGB view)
 SamplerState gHudSampler : register(s5); // point, clamp
+SamplerState gHudLinear : register(s6);  // bilinear, clamp
+
+static const float2 FONT_TEX_SIZE = float2(128.0, 48.0);
 
 struct VSIn
 {
@@ -46,10 +52,24 @@ float SdRoundBox(float2 p, float2 halfSize, float r)
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
+// "Sharp bilinear": keeps texels crisp at any (also fractional) scale and only blends inside the one screen
+// pixel around a texel edge. dUV = fwidth(uv).
+float2 SharpUV(float2 uv, float2 texSize, float2 dUV)
+{
+    float2 t = uv * texSize;
+    float2 fw = max(dUV * texSize, 1e-4);
+    float2 base = floor(t);
+    float2 cd = (t - base) - 0.5;
+    float2 range = max(0.5 - 0.5 * fw, 0.0);
+    float2 f = (cd - clamp(cd, -range, range)) / fw + 0.5;
+    return (base + f) / texSize;
+}
+
 float4 PSMain(VSOut i) : SV_Target
 {
     int kind = (int)(i.params.x + 0.5);
     float4 c = i.color;
+    float2 dUV = fwidth(i.uv);
 
     if (kind == 0) // rounded rect, filled or ring (params.w = ring width in px)
     {
@@ -68,15 +88,34 @@ float4 PSMain(VSOut i) : SV_Target
     }
     else if (kind == 2) // font glyph
     {
-        c.a *= gFont.SampleLevel(gHudSampler, i.uv, 0);
+        c.a *= gFont.SampleLevel(gHudLinear, SharpUV(i.uv, FONT_TEX_SIZE, dUV), 0);
     }
-    else // 3: soft shadow of a rounded box (params.w = softness in px; quad is expanded by 2*softness)
+    else if (kind == 3) // soft shadow of a rounded box (params.w = softness in px; quad is expanded by 2*softness)
     {
         float2 p = (i.uv - 0.5) * i.size;
         float s = max(i.params.w, 1.0);
         float d = SdRoundBox(p, i.size * 0.5 - s, i.params.z);
         float a = 1.0 - smoothstep(-s, s, d);
         c.a *= a * a;
+    }
+    else if (kind == 4) // item sprite from the atlas
+    {
+        float2 sz;
+        gAtlas.GetDimensions(sz.x, sz.y);
+        float4 t = gAtlas.SampleLevel(gHudLinear, SharpUV(i.uv, sz, dUV), 0);
+        c = float4(t.rgb * c.rgb, t.a * c.a);
+    }
+    else // 5: UiImage, optionally masked by a rounded box (params.z = radius, 0 = none)
+    {
+        float2 sz;
+        gImage.GetDimensions(sz.x, sz.y);
+        float4 t = gImage.SampleLevel(gHudLinear, SharpUV(i.uv, sz, dUV), 0);
+        c = float4(t.rgb * c.rgb, t.a * c.a);
+        if (i.params.z > 0.0)
+        {
+            float2 p = (i.uv - 0.5) * i.size;
+            c.a *= saturate(0.5 - SdRoundBox(p, i.size * 0.5, i.params.z));
+        }
     }
     if (c.a <= 0.002) discard;
     return c;

@@ -25,9 +25,14 @@ struct AudioFrame
     const char* musicOverride = nullptr;
 };
 
-// Procedural ambient + effect audio on XAudio2 (no sound files): positional waterfall roar and rivers,
-// wind, birds by day, crickets at night, rain, thunder, footsteps, block break/place, splashes.
+// Procedural audio on XAudio2 (no sound files): positional waterfall roar and rivers, wind, rain, thunder,
+// footsteps by surface, block break/place, splashes, per-region ambience beds (birds, insects, surf, drips, lava,
+// crystal drones...), generative music (see AudioMusic.h) and the gameplay sound cues posted with PostSound
+// (audio/SoundCue.h), which are drained every Update.
 // Init() failing (no audio device) is not fatal: every other call then does nothing.
+// Debug env: VOXEL_AUDIO_LOG=1 (periodic stats), VOXEL_AUDIO_WAV=path [VOXEL_AUDIO_SECS=10] (records the mix as
+// 32-bit float WAV, works without a device), VOXEL_AUDIO_CUES=a.b,c.d (plays cues in turn, 1 per second),
+// VOXEL_AUDIO_MUSIC_GAP=seconds (silence before the first piece, default 10).
 class AudioSystem
 {
 public:
@@ -41,6 +46,12 @@ public:
                 float dt);
     void SetMuted(bool muted);
     bool IsMuted() const;
+    // User volumes 0..1 (pause menu): music is separate from effects + ambience.
+    void SetMusicVolume(float v);
+    void SetSfxVolume(float v);
+    float MusicVolume() const;
+    float SfxVolume() const;
+    int MusicThemeNow() const; // audio::MusicTheme of the piece playing right now (0 = silence / between pieces)
     void Shutdown();
 
 private:
