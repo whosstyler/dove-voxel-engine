@@ -12,6 +12,8 @@ class UiPainter;
 struct HudSettings
 {
     float volume = 1.0f;   // master volume 0..1
+    float music = 0.7f;    // music volume 0..1
+    float sfx = 1.0f;      // effects + ambience volume 0..1
     float hudScale = 1.0f; // UI scale multiplier
 };
 

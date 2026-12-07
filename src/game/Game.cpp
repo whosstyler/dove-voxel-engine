@@ -339,6 +339,8 @@ void Game::Update(const InputState& input, float dt, int screenW, int screenH)
     af.indoors = audioMood.indoors;
     af.uiOpen = m_ui.IsOpen();
     af.musicOverride = audioMood.musicOverride;
+    m_audio->SetMusicVolume(musicVolume);
+    m_audio->SetSfxVolume(sfxVolume);
     m_audio->Update(*m_world, *m_player, *m_particles, af, dt);
 }
 

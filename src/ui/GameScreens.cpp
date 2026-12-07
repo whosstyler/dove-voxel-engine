@@ -556,7 +556,7 @@ protected:
     {
         using namespace UiTheme;
         const float w = m_settings ? 230.0f : 150.0f;
-        const float h = m_settings ? 160.0f : 160.0f;
+        const float h = m_settings ? 224.0f : 160.0f;
         const UiRect win = g.Center(w, h);
         g.Panel(win, m_settings ? "Settings" : "Paused");
         char buf[64];
@@ -591,6 +591,16 @@ protected:
         g.Text(lx, y, "Volume", 1.0f, text);
         if (g.Slider({lx, y + 11.0f, sw, 12.0f}, s.volume, 0.0f, 1.0f)) m_hud->ApplySettings(ctx);
         std::snprintf(buf, sizeof(buf), "%d%%", static_cast<int>(s.volume * 100.0f + 0.5f));
+        g.Text(win.Right() - 14.0f, y + 1.0f, buf, 0.75f, textDim, 2);
+        y += 32.0f;
+        g.Text(lx, y, "Music", 1.0f, text);
+        if (g.Slider({lx, y + 11.0f, sw, 12.0f}, s.music, 0.0f, 1.0f)) m_hud->ApplySettings(ctx);
+        std::snprintf(buf, sizeof(buf), "%d%%", static_cast<int>(s.music * 100.0f + 0.5f));
+        g.Text(win.Right() - 14.0f, y + 1.0f, buf, 0.75f, textDim, 2);
+        y += 32.0f;
+        g.Text(lx, y, "Effects", 1.0f, text);
+        if (g.Slider({lx, y + 11.0f, sw, 12.0f}, s.sfx, 0.0f, 1.0f)) m_hud->ApplySettings(ctx);
+        std::snprintf(buf, sizeof(buf), "%d%%", static_cast<int>(s.sfx * 100.0f + 0.5f));
         g.Text(win.Right() - 14.0f, y + 1.0f, buf, 0.75f, textDim, 2);
         y += 32.0f;
         g.Text(lx, y, "View distance", 1.0f, text);

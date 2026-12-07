@@ -724,7 +724,8 @@ int UiDialogueBox::Show(UiGui& g, float dt)
     }
 
     const float w = std::min(g.Width() - 40.0f, 440.0f), h = 74.0f;
-    const UiRect r{std::floor((g.Width() - w) * 0.5f), g.Height() - h - 14.0f, w, h};
+    // Sits above the hotbar and the health / energy bars (bottom ~56 logical px).
+    const UiRect r{std::floor((g.Width() - w) * 0.5f), g.Height() - h - 60.0f, w, h};
     g.Panel(r);
 
     // Portrait.

@@ -95,6 +95,8 @@ public:
 
     AudioMood audioMood;
     float masterVolume = 1.0f; // 0..1, set by the pause menu settings (HudSystem), fed to the audio every frame
+    float musicVolume = 0.7f;  // 0..1 user music volume (pause menu)
+    float sfxVolume = 1.0f;    // 0..1 user effects + ambience volume (pause menu)
 
 private:
     void BuildContext(const InputState* input, float dt);

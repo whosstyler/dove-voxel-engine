@@ -194,6 +194,8 @@ void HudSystem::Init(GameContext& ctx)
         {
             float v = 0;
             if (std::sscanf(line, "volume=%f", &v) == 1) settings.volume = std::max(0.0f, std::min(1.0f, v));
+            else if (std::sscanf(line, "music=%f", &v) == 1) settings.music = std::max(0.0f, std::min(1.0f, v));
+            else if (std::sscanf(line, "sfx=%f", &v) == 1) settings.sfx = std::max(0.0f, std::min(1.0f, v));
             else if (std::sscanf(line, "hudScale=%f", &v) == 1) settings.hudScale = std::max(0.75f, std::min(1.5f, v));
         }
         std::fclose(f);
@@ -206,7 +208,12 @@ void HudSystem::Init(GameContext& ctx)
 void HudSystem::ApplySettings(GameContext& ctx)
 {
     SetUiUserScale(settings.hudScale);
-    if (ctx.game) ctx.game->masterVolume = settings.volume;
+    if (ctx.game)
+    {
+        ctx.game->masterVolume = settings.volume;
+        ctx.game->musicVolume = settings.music;
+        ctx.game->sfxVolume = settings.sfx;
+    }
 }
 
 void HudSystem::SaveSettings() const
@@ -215,7 +222,8 @@ void HudSystem::SaveSettings() const
     std::filesystem::create_directories(SaveDirectory(), ec);
     if (FILE* f = std::fopen(SettingsPath().c_str(), "w"))
     {
-        std::fprintf(f, "volume=%.2f\nhudScale=%.2f\n", settings.volume, settings.hudScale);
+        std::fprintf(f, "volume=%.2f\nmusic=%.2f\nsfx=%.2f\nhudScale=%.2f\n", settings.volume, settings.music, settings.sfx,
+                     settings.hudScale);
         std::fclose(f);
     }
 }
