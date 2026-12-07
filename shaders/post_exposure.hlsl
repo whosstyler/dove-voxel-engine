@@ -38,6 +38,9 @@ void CSMain(uint tid : SV_GroupIndex)
         float day = gTimeParams.y;
         // Target key: what average luminance should map to. Darker at night so night stays night.
         float key = lerp(0.07, 0.2, day);
+        // Under a closing deck the eye should not fully adapt back to a sunny day: overcast reads darker and
+        // moodier (still readable: about half a stop at a full storm deck).
+        key *= lerp(1.0, 0.72, smoothstep(0.5, 1.0, gWeather.z));
         float target = clamp(key / max(avg, 1e-4), 0.30, 10.0);
         float4 st = gState[0];
         float now = gCameraPos.w;

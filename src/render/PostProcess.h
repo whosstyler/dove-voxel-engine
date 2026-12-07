@@ -4,8 +4,9 @@
 #include <memory>
 
 // Post-processing chain, HDR scene -> back buffer:
-//   SSAO (from depth) -> god rays (sun shafts, occlusion from depth) -> bloom (downsample/upsample chain)
-//   -> underwater distortion/tint -> exposure + ACES tonemap + colour grading + vignette -> FXAA -> crosshair.
+//   SSAO (from depth) -> god rays (screen-space sun shafts, occlusion from depth) -> volumetric light (half-res
+//   march through the shadow cascades and cloud shadow, blurred) -> bloom (downsample/upsample chain)
+//   -> underwater distortion/tint -> exposure + tonemap + lens flare + weather grading + vignette -> FXAA -> crosshair.
 // Apply() is called with FrameCB bound at b0 and samplers s0-s4 bound (see common.hlsli). It owns all
 // other state, and must unbind every SRV/RTV it bound before returning (the Renderer re-binds the HDR
 // texture as a render target next frame). Shaders: shaders/post_*.hlsl.

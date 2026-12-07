@@ -21,7 +21,8 @@ constexpr float BLOOM_THRESHOLD = 1.0f; // in exposed units
 constexpr float BLOOM_KNEE = 0.6f;
 constexpr float BLOOM_UP_WEIGHT = 0.9f;
 constexpr float SSAO_STRENGTH = 0.85f;
-constexpr float GODRAY_STRENGTH = 1.0f;
+constexpr float GODRAY_STRENGTH = 0.7f; // screen-space shafts; the shadow-mapped volumetric light does the rest
+constexpr float VOLUMETRIC_STRENGTH = 8.0f; // artistic boost over the physical haze density
 
 // One 2D render target / shader resource.
 struct Target
@@ -70,8 +71,9 @@ struct PostProcess::Impl
 
     // Shaders
     ComPtr<ID3D11VertexShader> vs;
-    ComPtr<ID3D11PixelShader> psSsao, psBlur, psGod, psDown, psUp, psTonemap, psFxaa;
+    ComPtr<ID3D11PixelShader> psSsao, psBlur, psGod, psVol, psVolBlur, psDown, psUp, psTonemap, psFxaa;
     ComPtr<ID3D11ComputeShader> csExposure;
+    unsigned frame = 0; // jitter sequence of the volumetric march
 
     // State
     ComPtr<ID3D11DepthStencilState> depthOff;
@@ -82,6 +84,7 @@ struct PostProcess::Impl
     // Resources
     Target ssaoA, ssaoB;   // half res, R8_UNORM
     Target rays;           // half res
+    Target volA, volB;     // half res volumetric light (march, blur ping-pong)
     Target bloom[BLOOM_LEVELS];
     Target ldr;            // full res, sRGB-encoded 8-bit (FXAA input)
     ComPtr<ID3D11Buffer> exposureBuf;
@@ -101,13 +104,15 @@ struct PostProcess::Impl
 bool PostProcess::Impl::CreateShaders(ID3D11Device* device)
 {
     ComPtr<ID3D11VertexShader> nvs;
-    ComPtr<ID3D11PixelShader> nSsao, nBlur, nGod, nDown, nUp, nTone, nFxaa;
+    ComPtr<ID3D11PixelShader> nSsao, nBlur, nGod, nVol, nVolBlur, nDown, nUp, nTone, nFxaa;
     ComPtr<ID3D11ComputeShader> nExp;
     bool ok = true;
     ok &= CreateVertexShader(device, L"post_fullscreen.hlsl", "VSFullscreen", nvs.GetAddressOf());
     ok &= CreatePixelShader(device, L"post_ssao.hlsl", "PSSsao", nSsao.GetAddressOf());
     ok &= CreatePixelShader(device, L"post_ssao.hlsl", "PSBlur", nBlur.GetAddressOf());
     ok &= CreatePixelShader(device, L"post_godrays.hlsl", "PSMain", nGod.GetAddressOf());
+    ok &= CreatePixelShader(device, L"post_volumetric.hlsl", "PSMarch", nVol.GetAddressOf());
+    ok &= CreatePixelShader(device, L"post_volumetric.hlsl", "PSBlur", nVolBlur.GetAddressOf());
     ok &= CreatePixelShader(device, L"post_bloom.hlsl", "PSDown", nDown.GetAddressOf());
     ok &= CreatePixelShader(device, L"post_bloom.hlsl", "PSUp", nUp.GetAddressOf());
     ok &= CreateComputeShader(device, L"post_exposure.hlsl", "CSMain", nExp.GetAddressOf());
@@ -118,6 +123,8 @@ bool PostProcess::Impl::CreateShaders(ID3D11Device* device)
     psSsao = nSsao;
     psBlur = nBlur;
     psGod = nGod;
+    psVol = nVol;
+    psVolBlur = nVolBlur;
     psDown = nDown;
     psUp = nUp;
     csExposure = nExp;
@@ -171,6 +178,8 @@ bool PostProcess::Impl::CreateTargets(ID3D11Device* device, int w, int h)
     ok &= CreateTarget(device, halfW, halfH, DXGI_FORMAT_R8_UNORM, ssaoA);
     ok &= CreateTarget(device, halfW, halfH, DXGI_FORMAT_R8_UNORM, ssaoB);
     ok &= CreateTarget(device, halfW, halfH, DXGI_FORMAT_R11G11B10_FLOAT, rays);
+    ok &= CreateTarget(device, halfW, halfH, DXGI_FORMAT_R11G11B10_FLOAT, volA);
+    ok &= CreateTarget(device, halfW, halfH, DXGI_FORMAT_R11G11B10_FLOAT, volB);
     for (int i = 0; i < BLOOM_LEVELS; ++i)
         ok &= CreateTarget(device, width >> (i + 1), height >> (i + 1), DXGI_FORMAT_R16G16B16A16_FLOAT, bloom[i]);
     ok &= CreateTarget(device, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, ldr);
@@ -275,7 +284,7 @@ bool PostProcess::ReloadShaders(ID3D11Device* device)
 }
 
 void PostProcess::Apply(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* hdrScene, ID3D11ShaderResourceView* depth,
-                        ID3D11RenderTargetView* backBuffer, ID3D11ShaderResourceView* /*shadowMaps*/)
+                        ID3D11RenderTargetView* backBuffer, ID3D11ShaderResourceView* shadowMaps)
 {
     Impl& s = *m;
     if (!s.ready || !s.vs || !hdrScene || !depth || !backBuffer) return;
@@ -332,6 +341,26 @@ void PostProcess::Apply(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* hdrS
         s.Pass(ctx, s.psGod.Get(), s.rays.rtv.Get(), s.halfW, s.halfH, s.blendOff.Get(), {hdrScene, depth}, g);
     }
 
+    // ---- 3b. volumetric light (half res): shadow-mapped march, then depth-aware blur H, V ----
+    // Without shadow maps (sun and moon below the horizon) there is no direct light to scatter: skipped.
+    ID3D11ShaderResourceView* vol = nullptr;
+    if (shadowMaps && s.psVol && s.psVolBlur)
+    {
+        PostParams v;
+        v.p0[0] = static_cast<float>(s.frame++ % 64u);
+        v.p0[1] = VOLUMETRIC_STRENGTH;
+        s.Pass(ctx, s.psVol.Get(), s.volA.rtv.Get(), s.halfW, s.halfH, s.blendOff.Get(), {depth, shadowMaps}, v);
+        PostParams bh;
+        bh.p0[0] = 1.0f / static_cast<float>(s.halfW);
+        s.Pass(ctx, s.psVolBlur.Get(), s.volB.rtv.Get(), s.halfW, s.halfH, s.blendOff.Get(),
+               {depth, nullptr, s.volA.srv.Get()}, bh);
+        PostParams bv;
+        bv.p0[1] = 1.0f / static_cast<float>(s.halfH);
+        s.Pass(ctx, s.psVolBlur.Get(), s.volA.rtv.Get(), s.halfW, s.halfH, s.blendOff.Get(),
+               {depth, nullptr, s.volB.srv.Get()}, bv);
+        vol = s.volA.srv.Get();
+    }
+
     // ---- 4. bloom: bright-pass downsample chain, then additive tent upsample chain ----
     {
         PostParams d;
@@ -372,7 +401,8 @@ void PostProcess::Apply(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* hdrS
         t.p1[2] = 1.0f / static_cast<float>(s.halfW);
         t.p1[3] = 1.0f / static_cast<float>(s.halfH);
         s.Pass(ctx, s.psTonemap.Get(), s.ldr.rtv.Get(), s.width, s.height, s.blendOff.Get(),
-               {hdrScene, depth, s.ssaoA.srv.Get(), s.rays.srv.Get(), s.bloom[0].srv.Get(), s.exposureSrv.Get()}, t);
+               {hdrScene, depth, s.ssaoA.srv.Get(), s.rays.srv.Get(), s.bloom[0].srv.Get(), s.exposureSrv.Get(), vol},
+               t);
     }
 
     // ---- 6. FXAA + crosshair into the back buffer ----
@@ -390,6 +420,8 @@ void PostProcess::Shutdown()
     s.psSsao.Reset();
     s.psBlur.Reset();
     s.psGod.Reset();
+    s.psVol.Reset();
+    s.psVolBlur.Reset();
     s.psDown.Reset();
     s.psUp.Reset();
     s.psTonemap.Reset();
@@ -403,6 +435,8 @@ void PostProcess::Shutdown()
     s.ssaoA = Target();
     s.ssaoB = Target();
     s.rays = Target();
+    s.volA = Target();
+    s.volB = Target();
     for (Target& t : s.bloom) t = Target();
     s.ldr = Target();
     s.exposureBuf.Reset();

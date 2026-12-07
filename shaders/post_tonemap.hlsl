@@ -1,6 +1,8 @@
-// Composite + tonemap: HDR scene * SSAO + god rays + bloom, underwater distortion/tint, exposure, PBR Neutral
-// tonemap, colour grading, vignette. Output is sRGB-encoded (with dither) into an 8-bit UNORM target that FXAA reads.
+// Composite + tonemap: HDR scene * SSAO + god rays + volumetric light + bloom, underwater distortion/tint, exposure,
+// sun lens flare, PBR Neutral tonemap, colour grading (greyer and cooler in rain), vignette. Output is
+// sRGB-encoded (with dither) into an 8-bit UNORM target that FXAA reads.
 #include "post_common.hlsli"
+#include "sky.hlsli"
 
 Texture2D<float4> gScene : register(t0);
 Texture2D<float> gDepth : register(t1);
@@ -8,6 +10,7 @@ Texture2D<float> gAO : register(t2);       // half res
 Texture2D<float4> gRays : register(t3);    // half res
 Texture2D<float4> gBloom : register(t4);   // half res
 StructuredBuffer<float4> gExposure : register(t5);
+Texture2D<float4> gVol : register(t6);     // half res volumetric light (unbound = none)
 
 // gP0: x = bloom intensity, y = SSAO strength, z = god-ray strength, w = unused
 // gP1: xy = half-res size, zw = 1 / half-res size
@@ -31,14 +34,16 @@ float3 PBRNeutral(float3 c)
     return lerp(c, newPeak.xxx, g);
 }
 
-// Depth-aware bilinear upsample of the half-res AO.
-float UpsampleAO(float2 uv, float zC)
+// Depth-aware bilinear upsample of the half-res AO (w) and volumetric light (rgb): the half-res samples across
+// a depth edge are ignored, so neither AO nor the light shafts bleed halos around silhouettes.
+float4 UpsampleHalf(float2 uv, float zC)
 {
     float2 hs = gP1.xy;
     float2 hp = uv * hs - 0.5;
     float2 base = floor(hp);
     float2 f = hp - base;
-    float sum = 0.0, wsum = 0.0;
+    float4 sum = 0.0;
+    float wsum = 0.0;
     [unroll]
     for (int j = 0; j < 2; ++j)
     {
@@ -46,17 +51,62 @@ float UpsampleAO(float2 uv, float zC)
         for (int i = 0; i < 2; ++i)
         {
             float2 tc = clamp(base + float2(i, j), 0.0, hs - 1.0);
-            float ao = gAO.Load(int3(tc, 0));
+            float4 v = float4(gVol.Load(int3(tc, 0)).rgb, gAO.Load(int3(tc, 0)));
             float d = gDepth.SampleLevel(gPointClamp, (tc + 0.5) * gP1.zw, 0);
             float z = d >= 0.99999 ? 1e5 : LinearizeDepth(d);
             float wb = (i == 0 ? 1.0 - f.x : f.x) * (j == 0 ? 1.0 - f.y : f.y);
             float wd = 1.0 / (abs(z - zC) / (0.05 * zC + 0.05) + 0.02);
             float w = wb * wd + 1e-5;
-            sum += ao * w;
+            sum += v * w;
             wsum += w;
         }
     }
     return sum / wsum;
+}
+
+// Sun lens flare in exposed units: a chain of soft coloured ghosts along the line from the sun through the
+// screen centre plus a faint horizontal streak. Fades out when terrain or clouds hide the disc.
+float3 LensFlare(float2 uv)
+{
+    float3 s = gSunDir.xyz;
+    float amt = smoothstep(-0.02, 0.06, s.y) * (1.0 - SkyOvercast());
+    if (amt <= 0.0) return 0.0;
+    float4 clip = mul(float4(gCameraPos.xyz + s * 1000.0, 1.0), gViewProj);
+    if (clip.w <= 0.0) return 0.0;
+    float2 sunUV = float2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+    float2 edge = abs(sunUV - 0.5);
+    amt *= 1.0 - smoothstep(0.42, 0.55, max(edge.x, edge.y));
+    if (amt <= 0.0) return 0.0;
+
+    // Visibility: sky (not terrain) around the disc, and the disc itself still bright (not behind a cloud).
+    static const float2 TAPS[5] = {float2(0, 0), float2(0.008, 0), float2(-0.008, 0), float2(0, 0.012), float2(0, -0.012)};
+    float vis = 0.0;
+    [unroll] for (int k = 0; k < 5; ++k)
+        vis += gDepth.SampleLevel(gPointClamp, sunUV + TAPS[k], 0) >= 0.99999 ? 0.2 : 0.0;
+    vis *= smoothstep(2.0, 8.0, PostLuma(gScene.SampleLevel(gLinearClamp, sunUV, 0).rgb));
+    amt *= vis;
+    if (amt <= 0.0) return 0.0;
+
+    float2 aspect = float2(gScreenSize.x * gScreenSize.w, 1.0);
+    float2 axis = 0.5 - sunUV;
+    // (position along the axis, radius, intensity), colour
+    static const float3 GHOST[5] = {float3(0.55, 0.035, 0.9), float3(1.25, 0.09, 0.35), float3(1.55, 0.05, 0.6),
+                                    float3(1.9, 0.14, 0.22), float3(2.35, 0.045, 0.5)};
+    static const float3 GHOST_COL[5] = {float3(1.0, 0.65, 0.35), float3(0.45, 1.0, 0.55), float3(0.4, 0.6, 1.0),
+                                        float3(0.8, 0.45, 1.0), float3(1.0, 0.8, 0.5)};
+    float3 col = 0.0;
+    [unroll] for (int g = 0; g < 5; ++g)
+    {
+        float2 c = sunUV + axis * GHOST[g].x;
+        float r = length((uv - c) * aspect) / GHOST[g].y;
+        // Soft disc with a slightly brighter rim (aperture ghost).
+        float disc = smoothstep(1.0, 0.75, r) * (0.6 + 0.4 * smoothstep(0.4, 0.95, r));
+        col += GHOST_COL[g] * disc * GHOST[g].z;
+    }
+    float2 dq = (uv - sunUV) * aspect;
+    col += float3(0.75, 0.85, 1.0) * exp(-abs(dq.y) * 260.0) * exp(-abs(dq.x) * 5.0) * 0.6;
+    float3 tint = SkySunTransmit(s.y, 0.8);
+    return col * tint * amt * 0.06;
 }
 
 float4 PSMain(PostVSOut i) : SV_Target
@@ -79,19 +129,27 @@ float4 PSMain(PostVSOut i) : SV_Target
     float3 scene = gScene.SampleLevel(gLinearClamp, uv, 0).rgb;
     float depth = gDepth.SampleLevel(gPointClamp, uv, 0);
 
-    // SSAO: geometry only (depth < 1), fades with distance.
+    // SSAO: geometry only (depth < 1), fades with distance. Volumetric light over everything.
+    float3 vol;
     if (depth < 0.99999)
     {
         float zC = LinearizeDepth(depth);
-        float ao = UpsampleAO(uv, zC);
+        float4 half4 = UpsampleHalf(uv, zC);
         float fade = 1.0 - smoothstep(60.0, 180.0, zC);
-        scene *= lerp(1.0, ao, gP0.y * fade);
+        scene *= lerp(1.0, half4.w, gP0.y * fade);
+        vol = half4.rgb;
     }
+    else
+    {
+        vol = gVol.SampleLevel(gLinearClamp, uv, 0).rgb;
+    }
+    scene += vol;
 
     float3 rays = gRays.SampleLevel(gLinearClamp, uv, 0).rgb;
     float3 bloom = gBloom.SampleLevel(gLinearClamp, uv, 0).rgb;
 
     float3 c = (scene + rays * gP0.z) * exposure + bloom * gP0.x;
+    if (uw < 0.5) c += LensFlare(i.uv);
 
     if (uw > 0.5)
     {
@@ -111,7 +169,10 @@ float4 PSMain(PostVSOut i) : SV_Target
     mapped *= lerp(float3(1.0, 1.0, 1.0), float3(1.045, 1.0, 0.925), smoothstep(0.45, 1.0, lum));
     mapped = lerp(mapped, mapped * mapped * (3.0 - 2.0 * mapped), 0.08);
     lum = PostLuma(mapped);
-    mapped = saturate(lerp(float3(lum, lum, lum), mapped, uw > 0.5 ? 1.0 : 1.2));
+    // Rain: flatter, greyer and a little cooler - a wet, moody day rather than a dimmed sunny one.
+    float rain = gWeather.x;
+    mapped = saturate(lerp(float3(lum, lum, lum), mapped, uw > 0.5 ? 1.0 : lerp(1.2, 0.88, rain)));
+    mapped *= lerp(float3(1.0, 1.0, 1.0), float3(0.95, 0.99, 1.05), rain);
 
     // Vignette (aspect corrected, stronger underwater).
     float2 q = (i.uv - 0.5) * float2(gScreenSize.x / gScreenSize.y, 1.0);

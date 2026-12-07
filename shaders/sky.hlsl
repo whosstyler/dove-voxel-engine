@@ -1,6 +1,10 @@
 // Sky pass: full-screen triangle, rebuilds the view ray from gInvViewProj and paints
-// atmosphere + stars + milky way + moon + sun + animated clouds into the HDR target.
+// atmosphere + stars + shooting stars + milky way + moon + sun + cirrus + the volumetric clouds (raymarched at
+// reduced resolution by clouds.hlsl, t0) + lightning bolts + rainbow into the HDR target.
 #include "sky.hlsli"
+
+// Resolved volumetric clouds: rgb = premultiplied radiance, a = opacity. Unbound (all zero) = no clouds.
+Texture2D<float4> gClouds : register(t0);
 
 struct VSOut
 {
@@ -58,104 +62,152 @@ float Fbm(float2 p, int octaves)
     return s;
 }
 
-// ---------------------------------------------------------------- clouds
-static const float CLOUD_ALT = 200.0;   // main layer altitude (world Y)
-static const float CLOUD_ALT_HI = 430.0; // thin cirrus layer
+// ---------------------------------------------------------------- cirrus
+static const float CLOUD_ALT_HI = 520.0; // thin cirrus layer far above the cumulus slab
 
-// Cloud coverage/density at a world XZ position. Drifts with the wind.
-float CloudDensity(float2 xz, float lod, float t)
+// Thin high cirrus streaks (2D). rgb premultiplied by alpha, alpha in .a. Hidden once the deck closes.
+float4 ShadeCirrus(float3 dir, float3 skyBehind)
 {
-    float2 wind = gWind.xy;
-    float wl = length(wind);
-    wind = wl > 1e-4 ? wind / wl : float2(1.0, 0.3);
-    float2 drift = wind * (t * (2.2 + 4.0 * gWind.z)); // blocks per second
-    float2 p = (xz + drift) * 0.0016;
-    // Domain warp for billowy, non-grid-aligned shapes.
-    float2 warp = float2(ValueNoise(p * 1.7 + 3.1), ValueNoise(p * 1.7 - 7.7)) - 0.5;
-    p += warp * 0.45;
-    float base = Fbm(p, 5);
-    float coverage = 0.46;
-    float d = (base - coverage) / 0.15;
-    // Erode with high-frequency billows so the silhouettes and the interior are puffy, not smooth.
-    float2 q = p * 9.0 + float2(t * 0.004, 0.0);
-    float detail = Fbm(q, lod > 0.5 ? 2 : 3);
-    d = max(d - detail * 0.7 * (1.0 - saturate(d) * 0.5), 0.0);
-    return min(d, 3.0); // unclamped thickness: > 1 inside the cloud body (drives self-shadowing)
+    float dy = dir.y;
+    float camY = gCameraPos.y;
+    if (dy <= 0.0005 || camY > CLOUD_ALT_HI - 5.0) return 0.0;
+    float3 s = gSunDir.xyz;
+    float cosT = dot(dir, s);
+    float3 sunLight = SkySunTransmit(s.y, 0.4) * max(SkyClearSunIntensity(), SKY_REF_SUN * 0.6 * smoothstep(-0.12, 0.03, s.y));
+    float3 moonLight = float3(0.55, 0.65, 1.0) * gMoonDir.w * smoothstep(-0.2, 0.1, gMoonDir.y) * 1.6;
+    float3 amb = SkyClearColor(normalize(float3(0.0, 1.0, 0.0) + dir * 0.3));
+
+    float t = (CLOUD_ALT_HI - camY) / dy;
+    float2 xz = gCameraPos.xz + dir.xz * t;
+    float2 p = (xz + CLOUD_WIND_DIR * gCameraPos.w * 7.0) * float2(0.0010, 0.0026);
+    float c = Fbm(p + Fbm(p * 2.0, 2) * 0.6, 4);
+    float a = smoothstep(0.54, 0.86, c) * 0.34 * smoothstep(0.02, 0.2, dy) * (1.0 - SkyOvercast());
+    if (a <= 0.0) return 0.0;
+    float3 col = (sunLight * (0.35 + 0.8 * SkyHG(cosT, 0.6) * 4.0 * PI * 0.12) * smoothstep(-0.12, 0.05, s.y) +
+                  amb * 0.9 + moonLight * 0.4) * 0.8;
+    col = lerp(skyBehind, col, exp(-t * 0.00015));
+    return float4(col * a, a);
 }
 
-// Returns rgb premultiplied by alpha in .rgb, alpha in .a (colour already includes lighting).
-float4 ShadeClouds(float3 dir, float3 skyBehind)
+// ---------------------------------------------------------------- lightning bolt
+// 1D value noise with linear interpolation: jagged, like a lightning channel.
+float JagNoise(float x, float seed)
 {
-    float camY = gCameraPos.y;
-    float dy = dir.y;
-    float4 outc = 0.0;
-    if (dy <= 0.0005) return outc;
+    float i = floor(x);
+    return lerp(Hash12(float2(i, seed)), Hash12(float2(i + 1.0, seed)), x - i) * 2.0 - 1.0;
+}
 
-    float3 s = gSunDir.xyz;
-    float sunI = SkySunIntensity();
-    float cosT = dot(dir, s);
-    float3 sunLight = SkySunTransmit(s.y, 0.4) * sunI;
-    // Moonlit clouds at night.
-    float3 moonLight = float3(0.55, 0.65, 1.0) * gMoonDir.w * smoothstep(-0.2, 0.1, gMoonDir.y) * 1.6;
-    float3 amb = GetSkyColor(normalize(float3(0.0, 1.0, 0.0) + dir * 0.3)) * 0.85 + gAmbientColor.rgb * 0.15;
-    float horizonFade = smoothstep(0.0, 0.14, dy);
+// Lateral displacement (blocks) of the channel u blocks below its top.
+float BoltOffset(float u, float seed)
+{
+    return JagNoise(u / 34.0, seed) * 22.0 + JagNoise(u / 9.0, seed + 3.1) * 6.0 + JagNoise(u / 2.5, seed + 7.7) * 1.6;
+}
 
-    // ---- main cumulus layer ----
-    if (camY < CLOUD_ALT - 5.0)
+// Branching bolt from the cloud base to the ground at the current strike, drawn while the flash is bright.
+// Modelled on a vertical sheet facing the camera at the strike distance.
+float3 LightningBolt(float3 dir)
+{
+    float w = gWeather.w * smoothstep(0.3, 0.6, gWeather.x);
+    if (w < 0.2) return 0.0;
+    float4 st = LightningStrike();
+    float2 rel = st.xz - gCameraPos.xz;
+    float D = length(rel);
+    float hl = length(dir.xz);
+    if (hl < 1e-3 || dot(dir.xz, rel) <= 0.0) return 0.0;
+    float y = gCameraPos.y + dir.y / hl * D; // height of the view ray at the strike distance
+    float u = st.y - y;                       // depth below the cloud base
+    if (u < 0.0 || y < 40.0) return 0.0;
+    // Signed lateral offset (blocks) of the ray from the strike, measured in the plane facing the camera.
+    float2 side = float2(-rel.y, rel.x) / D;
+    float lat = dot(dir.xz / hl, side) * D;
+    float seed = st.w * 100.0;
+    // Angular size of a pixel (vertical fov / height) -> widths in pixels.
+    float pixA = 2.0 / (gProj[1][1] * gScreenSize.y);
+    float toPx = 1.0 / (D * pixA);
+
+    float off = BoltOffset(u, seed);
+    float dpx = abs(lat - off) * toPx;
+    float core = exp(-dpx * dpx * 0.35);
+    float glow = exp(-dpx * 0.08) * 0.10;
+    // Two branches that split off and fade out.
+    [unroll] for (int b = 0; b < 2; ++b)
     {
-        float t = (CLOUD_ALT - camY) / dy;
-        float2 xz = gCameraPos.xz + dir.xz * t;
-        float thickness = CloudDensity(xz, t > 2500.0 ? 1.0 : 0.0, gCameraPos.w);
-        float dens = smoothstep(0.0, 1.0, saturate(thickness));
-        if (dens > 0.002)
+        float hb = Hash12(float2(seed, 5.0 + b));
+        float ub = lerp(20.0, 70.0, hb);
+        float len = lerp(30.0, 75.0, Hash12(float2(seed, 9.0 + b)));
+        if (u > ub && u < ub + len)
         {
-            // Light march towards the sun in the plane (cloud thickness ~ 70 blocks) for self shadowing.
-            float2 sdir = s.xz / max(s.y, 0.25);
-            float2 sstep = sdir * 12.0;
-            float od = 0.0;
-            od += CloudDensity(xz + sstep * 1.0, 0.0, gCameraPos.w);
-            od += CloudDensity(xz + sstep * 2.5, 0.0, gCameraPos.w);
-            od += CloudDensity(xz + sstep * 5.0, 1.0, gCameraPos.w);
-            float sunVisible = smoothstep(-0.08, 0.1, s.y);
-            float trans = exp(-od * 0.45);
-            float powder = 1.0 - exp(-dens * 3.0) * 0.5;
-            // Forward-scattering silver lining (strong where the cloud is thin and we look towards the sun).
-            float hg = SkyHG(cosT, 0.65) * 4.0 * PI * 0.12 + 0.55 * SkyHG(cosT, -0.2) * 4.0 * PI * 0.1;
-            float thin = 1.0 - dens;
-            float3 direct = sunLight * sunVisible * (trans * 0.85 + 0.22 * exp(-od * 0.3)) * (0.55 + hg * (0.6 + 2.5 * thin * trans));
-            // Dark bases: cloud underside sees little direct light and a darker ambient.
-            float base = lerp(0.62, 1.0, saturate(trans * 0.6 + 0.4 * (1.0 - dens)));
-            float3 col = (direct + (amb * 0.95 + moonLight * 0.6) * base) * powder * 1.5;
-            // At sunset the sun-facing clouds catch warm light from below: boost red band.
-            float glowBand = (1.0 - smoothstep(0.0, 0.25, abs(s.y))) * saturate(cosT * 0.5 + 0.5);
-            col += sunLight * glowBand * 0.80 * (1.0 - dens * 0.5) * float3(1.0, 0.60, 0.45);
-            // Aerial perspective towards the horizon.
-            float fade = exp(-t * 0.00028);
-            col = lerp(skyBehind, col, fade);
-            float alpha = saturate(dens * 1.05) * horizonFade * lerp(0.35, 1.0, fade);
-            outc.rgb = col * alpha;
-            outc.a = alpha;
+            float sgn = b == 0 ? 1.0 : -1.0;
+            float bo = BoltOffset(ub, seed) + sgn * (u - ub) * lerp(0.5, 1.1, hb) + JagNoise((u - ub) / 5.0, seed + 11.0 + b) * 3.5;
+            float fb = 1.0 - (u - ub) / len;
+            float db = abs(lat - bo) * toPx;
+            core = max(core, exp(-db * db * 0.6) * fb * 0.6);
+            glow += exp(-db * 0.12) * 0.05 * fb;
         }
     }
+    // The channel dims slightly towards the ground behind the rain.
+    float fall = 1.0 - 0.35 * saturate(u / 160.0);
+    return float3(0.80, 0.86, 1.0) * (core * 60.0 + glow * 6.0) * fall * smoothstep(0.2, 0.7, w);
+}
 
-    // ---- thin high cirrus streaks ----
-    if (camY < CLOUD_ALT_HI - 5.0)
+// ---------------------------------------------------------------- rainbow
+// After the rain (wet, little rain left, sun out) a faint bow opposite the sun: primary at 42 deg (red outside)
+// and a fainter, reversed secondary at 51 deg, with the brighter sky inside the primary.
+float3 Rainbow(float3 dir)
+{
+    float3 s = gSunDir.xyz;
+    float amt = smoothstep(0.25, 0.6, gWeather.y) * (1.0 - smoothstep(0.08, 0.35, gWeather.x)) *
+                smoothstep(0.0, 0.08, s.y) * (1.0 - smoothstep(0.85, 0.97, gWeather.z));
+    if (amt <= 0.0) return 0.0;
+    float ang = degrees(acos(clamp(dot(dir, -s), -1.0, 1.0)));
+    float3 c = 0.0;
+    // Spectral band: x = 0 violet (inner edge) .. 1 red (outer edge).
+    float x1 = (ang - 40.4) / 2.2;
+    if (x1 > -0.3 && x1 < 1.3)
     {
-        float t = (CLOUD_ALT_HI - camY) / dy;
-        float2 xz = gCameraPos.xz + dir.xz * t;
-        float2 wind = float2(0.8, 0.6);
-        float2 p = (xz + wind * gCameraPos.w * 6.0) * float2(0.0012, 0.0030);
-        float c = Fbm(p + Fbm(p * 2.0, 2) * 0.6, 4);
-        float a = smoothstep(0.52, 0.85, c) * 0.38 * smoothstep(0.02, 0.2, dy);
-        float3 col = (sunLight * (0.35 + 0.8 * SkyHG(cosT, 0.6) * 4.0 * PI * 0.12) * smoothstep(-0.08, 0.1, s.y) +
-                      amb * 0.9 + moonLight * 0.4) * 0.8;
-        col = lerp(skyBehind, col, exp(-t * 0.00018));
-        // blend underneath the main layer
-        float4 hi = float4(col * a, a);
-        outc.rgb = outc.rgb + hi.rgb * (1.0 - outc.a);
-        outc.a = outc.a + hi.a * (1.0 - outc.a);
+        float3 spec = saturate(float3(1.0 - abs(x1 - 0.85) * 2.6, 1.0 - abs(x1 - 0.5) * 2.8, 1.0 - abs(x1 - 0.15) * 2.6));
+        spec += float3(0.35, 0.0, 0.3) * saturate(1.0 - abs(x1 - 0.0) * 5.0); // violet = blue + a bit of red
+        c += spec;
     }
-    return outc;
+    float x2 = (53.6 - ang) / 3.4;
+    if (x2 > -0.3 && x2 < 1.3)
+    {
+        float3 spec = saturate(float3(1.0 - abs(x2 - 0.85) * 2.4, 1.0 - abs(x2 - 0.5) * 2.6, 1.0 - abs(x2 - 0.15) * 2.4));
+        c += spec * 0.38;
+    }
+    c += 0.06 * smoothstep(41.0, 30.0, ang) * smoothstep(10.0, 30.0, ang);
+    float3 sunT = SkySunTransmit(s.y, 0.5);
+    return c * sunT * SkySunIntensity() * 0.05 * amt * smoothstep(-0.01, 0.06, dir.y);
+}
+
+// ---------------------------------------------------------------- shooting stars
+// About every other 7-second window at night a meteor streaks across part of the sky for 0.8 s.
+float3 ShootingStar(float3 dir, float t)
+{
+    float bin = floor(t / 7.0);
+    float h = Hash12(float2(bin, 3.7));
+    if (h > 0.5) return 0.0;
+    float start = Hash12(float2(bin, 8.1)) * 5.5;
+    float lt = (t - bin * 7.0 - start) / 0.8;
+    if (lt < 0.0 || lt > 1.0) return 0.0;
+    float az = Hash12(float2(bin, 1.3)) * 2.0 * PI;
+    float el = lerp(0.35, 1.1, Hash12(float2(bin, 2.9)));
+    float3 a = float3(cos(az) * cos(el), sin(el), sin(az) * cos(el));
+    float3 travel = normalize(cross(a, float3(Hash12(float2(bin, 6.6)) - 0.5, 0.2, Hash12(float2(bin, 7.4)) - 0.5)));
+    travel = normalize(travel - float3(0.0, 0.5, 0.0) * max(travel.y, 0.0)); // fall rather than climb
+    float arc = 0.35;
+    float3 head = normalize(a + travel * arc * lt);
+    float3 tail = normalize(a + travel * arc * max(lt - 0.3, 0.0));
+    // Distance from dir to the segment tail-head (small angles: chord distances).
+    float3 seg = head - tail;
+    float sl = max(dot(seg, seg), 1e-8);
+    float k = saturate(dot(dir - tail, seg) / sl);
+    float3 closest = tail + seg * k;
+    float d = length(dir - closest);
+    float pixA = 2.0 / (gProj[1][1] * gScreenSize.y);
+    float dpx = d / pixA;
+    float bright = exp(-dpx * dpx * 0.5) * (0.25 + 0.75 * k) * sin(lt * PI);
+    return float3(0.85, 0.92, 1.0) * bright * 6.0;
 }
 
 // ---------------------------------------------------------------- stars
@@ -298,12 +350,13 @@ float4 PSMain(VSOut i) : SV_Target
 
     float3 s = gSunDir.xyz;
     float nightAmt = 1.0 - smoothstep(-0.16, 0.04, s.y);
+    float oc = SkyOvercast();
 
-    // Stars + milky way, only at night, fade out near the horizon.
+    // Stars + milky way, only at night, fade out near the horizon and behind the overcast.
     float horizon = smoothstep(0.0, 0.18, dir.y);
-    if (nightAmt > 0.001 && dir.y > 0.0)
+    if (nightAmt > 0.001 && dir.y > 0.0 && oc < 0.999)
     {
-        float3 st = (Stars(dir, t) + MilkyWay(dir)) * nightAmt * horizon;
+        float3 st = (Stars(dir, t) + MilkyWay(dir) + ShootingStar(dir, t)) * nightAmt * horizon * (1.0 - oc);
         // moonlight washes out dim stars
         st *= 1.0 - 0.6 * saturate(gMoonDir.w * 3.0) * smoothstep(0.7, 1.0, dot(dir, gMoonDir.xyz));
         col += st * 2.0;
@@ -321,9 +374,15 @@ float4 PSMain(VSOut i) : SV_Target
     float3 sun = SunDisc(dir, cov);
     col = lerp(col, 0.0, cov * smoothstep(-0.03, 0.03, dir.y)) + sun;
 
-    // Clouds over everything.
-    float4 cl = ShadeClouds(dir, sky);
-    col = col * (1.0 - cl.a) + cl.rgb;
+    // High cirrus, then the volumetric cumulus over everything.
+    float4 ci = ShadeCirrus(dir, sky);
+    col = col * (1.0 - ci.a) + ci.rgb;
+    float4 cl = gClouds.SampleLevel(gLinearClamp, i.uv, 0);
+    col = col * saturate(1.0 - cl.a) + cl.rgb;
+
+    // Below the cloud base, in front of the clouds: lightning channel and the rainbow in the rain curtain.
+    col += LightningBolt(dir);
+    col += Rainbow(dir) * (1.0 - 0.5 * cl.a);
 
     return float4(max(col, 0.0), 1.0);
 }
