@@ -277,8 +277,19 @@ float3 GetSkyColor(float3 dir)
     {
         // Thinner air up here: a brighter, cleaner sky; below the horizon the sunlit sea of clouds.
         col *= 1.12;
+        float3 sd = gSunDir.xyz;
+        float day = smoothstep(-0.05, 0.2, sd.y);
+        // a deeper, cleaner blue overhead: little haze up here to whiten it
+        float upK = smoothstep(0.02, 0.6, dir.y) * day;
+        float skyL = SkyLuma(col);
+        col = max(skyL + (col - skyL) * (1.0 + 0.6 * upK), 0.0);
+        col *= lerp(float3(1.0, 1.0, 1.0), float3(0.76, 0.9, 1.1), upK);
         float3 sea = SkyLuma(col) * float3(1.02, 1.03, 1.08) * 1.15;
         col = lerp(col, sea, smoothstep(0.0, -0.12, dir.y));
+        // golden band along the horizon and over the cloud sea, strongest under the sun
+        float toward = saturate(dot(normalize(dir.xz + 1e-5), normalize(sd.xz + 1e-5)) * 0.5 + 0.5);
+        float band = exp(-abs(dir.y) * 8.0);
+        col += float3(1.0, 0.64, 0.32) * (band * (0.2 + 0.8 * toward * toward) * day * SkyLuma(col) * 0.5);
     }
     return col;
 }
@@ -303,13 +314,15 @@ float3 ApplyFog(float3 color, float3 worldPos)
         float depth = max(gWind.w - gCameraPos.y, 0.0);
         float light = (0.10 + 0.90 * gTimeParams.y) * exp(-depth * 0.045) + 0.02;
         light *= lerp(1.0, 0.55, SkyOvercast());
-        float3 deep = float3(0.020, 0.200, 0.270) * 1.6;
-        float3 shallow = float3(0.060, 0.330, 0.360) * 1.6;
+        // Swamp water (gWaterParams.x): murky green-brown and much thicker.
+        float murk = gWaterParams.x;
+        float3 deep = lerp(float3(0.020, 0.200, 0.270), float3(0.030, 0.050, 0.018), murk) * 1.6;
+        float3 shallow = lerp(float3(0.060, 0.330, 0.360), float3(0.110, 0.130, 0.050), murk) * 1.6;
         float3 fogCol = lerp(deep, shallow, exp(-depth * 0.08)) * light;
-        float f = 1.0 - exp(-d * 0.05);
+        float f = 1.0 - exp(-d * lerp(0.05, 0.22, murk));
         f = max(f, smoothstep(fogStart, fogEnd, d));
-        // Light is absorbed with distance: red first, then green.
-        float3 absorb = exp(-d * float3(0.10, 0.035, 0.025));
+        // Light is absorbed with distance: red first, then green (blue first in the tannin-brown swamp).
+        float3 absorb = exp(-d * lerp(float3(0.10, 0.035, 0.025), float3(0.20, 0.15, 0.32), murk));
         return lerp(color * absorb, fogCol, f);
     }
 

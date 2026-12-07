@@ -260,8 +260,34 @@ float3 StarField(float3 cd, float t)
 float3 Stars(float3 dir, float t) { return StarField(CelestialDir(dir), t); }
 
 // ---------------------------------------------------------------- dream realm
-// The Dream dimension's void: deep indigo all around, a slowly turning starfield and drifting soft pink /
-// violet nebulae (no sun, no horizon).
+// Drifting aurora curtains of the dream realm: two ribbons of vertical rays circling the sky above the islands,
+// teal at their sharp lower hem, fading into violet as they rise. The noise runs on a circle (cos/sin of the
+// azimuth), so there is no seam behind the viewer.
+float3 DreamAurora(float3 dir, float t)
+{
+    if (dir.y < -0.05) return 0.0;
+    float2 ring = normalize(dir.xz + 1e-5);
+    float3 col = 0.0;
+    [unroll] for (int k = 0; k < 2; ++k)
+    {
+        float fk = (float)k;
+        float drift = t * (k == 0 ? 0.018 : -0.013);
+        float2 rp = RotateAxis(float3(ring.x, 0.0, ring.y), float3(0.0, 1.0, 0.0), drift).xz;
+        float wave = Fbm(rp * (2.0 + 1.2 * fk) + float2(3.7 * fk, 1.3), 3);
+        float hem = 0.16 + 0.20 * fk + 0.22 * (wave - 0.5); // elevation (sin) of the curtain's lower hem
+        float h = dir.y - hem;
+        float body = smoothstep(-0.015, 0.025, h) * exp(-max(h, 0.0) * (5.5 - 1.5 * fk));
+        float rays = ValueNoise(rp * (22.0 + 9.0 * fk) + float2(0.0, t * 0.12 + 5.1 * fk));
+        rays = 0.3 + 0.7 * smoothstep(0.25, 0.85, rays);
+        float patch = smoothstep(0.38, 0.68, Fbm(rp * 1.4 + float2(11.0 + 4.0 * fk, t * 0.006), 2));
+        float3 tint = lerp(float3(0.22, 1.0, 0.72), float3(0.72, 0.36, 1.0), saturate(h * 3.5));
+        col += tint * body * rays * patch * (0.20 - 0.06 * fk);
+    }
+    return col;
+}
+
+// The Dream dimension's void: deep indigo all around, a slowly turning starfield, drifting soft pink /
+// violet nebulae and aurora curtains (no sun, no horizon).
 float3 DreamSky(float3 dir, float t)
 {
     float3 cd = RotateAxis(dir, normalize(float3(0.25, 1.0, 0.1)), t * 0.006);
@@ -292,6 +318,7 @@ float3 DreamSky(float3 dir, float t)
         float tw = 0.6 + 0.4 * sin(t * (1.0 + 2.0 * h.z) + h.y * 30.0);
         col += tint * (exp(-dd * dd * 90.0) * 6.0 + exp(-dd * 9.0) * 0.08) * tw;
     }
+    col += DreamAurora(dir, t);
     return col;
 }
 
@@ -348,7 +375,8 @@ float3 SunDisc(float3 dir, out float coverage)
 {
     float3 s = normalize(gSunDir.xyz);
     float cosA = dot(dir, s);
-    float R = 0.030; // angular radius (artistic: larger than the real 0.0047 rad)
+    bool skyRealm = CurrentDimension() == DIM_SKY; // thin air: a larger, softer sun in a wide warm glow
+    float R = skyRealm ? 0.040 : 0.030; // angular radius (artistic: larger than the real 0.0047 rad)
     float ang = acos(clamp(cosA, -1.0, 1.0));
     coverage = 0.0;
     float3 sunT = SkySunTransmit(s.y, 0.9);
@@ -364,11 +392,12 @@ float3 SunDisc(float3 dir, out float coverage)
         // Low sun: the disc is reddened like the sky around it, so lift it (x4 at the horizon) to stay the
         // brightest thing in the frame instead of a dull orange ball inside the horizon glow.
         float lowSun = 1.0 + 3.0 * (1.0 - smoothstep(0.0, 0.25, s.y));
-        col += sunT * limb * edge * (SkyLuma(sunT) * 0.6 + 0.4) * 12.0 * max(sunI, 0.5) * lowSun;
+        col += sunT * limb * edge * (SkyLuma(sunT) * 0.6 + 0.4) * 12.0 * max(sunI, 0.5) * lowSun * (skyRealm ? 0.55 : 1.0);
     }
     // Bloom-friendly halo: tight bright core plus broad glow.
     float a2 = ang * ang;
     float halo = 0.35 / (1.0 + a2 / (0.035 * 0.035)) + 0.05 / (1.0 + a2 / (0.10 * 0.10));
+    if (skyRealm) halo = halo * 0.7 + 0.03 / (1.0 + a2 / (0.2 * 0.2));
     col += SkySunTransmit(s.y, 0.8) * halo * sunI * 0.9;
     return col * smoothstep(-0.03, 0.03, dir.y);
 }
@@ -403,7 +432,7 @@ float4 PSMain(VSOut i) : SV_Target
         float3 st = (Stars(dir, t) + MilkyWay(dir) + ShootingStar(dir, t)) * nightAmt * horizon * (1.0 - oc);
         // moonlight washes out dim stars
         st *= 1.0 - 0.6 * saturate(gMoonDir.w * 3.0) * smoothstep(0.7, 1.0, dot(dir, gMoonDir.xyz));
-        col += st * 2.0;
+        col += st * (CurrentDimension() == DIM_SKY ? 3.0 : 2.0); // above the haze the stars are brighter
     }
 
     // Moon and sun are drawn over the sky but under the clouds.

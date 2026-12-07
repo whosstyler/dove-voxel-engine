@@ -100,8 +100,18 @@ float3 SeasonalFoliage(float3 albedo, float3 wp, float green, bool leaves, bool 
     float3 autumnLeaf = lerp(luma * 2.4 * warm, albedo * float3(1.05, 0.9, 0.6), smoothstep(0.78, 0.9, patch) * 0.6);
     float3 autumnGrass = lerp(albedo, luma * 1.9 * float3(0.98, 0.80, 0.36), 0.6);
     float3 autumn = evergreen ? albedo * float3(0.95, 0.92, 0.85) : (leaves ? autumnLeaf : autumnGrass);
-    // winter: grey-green, a little darker and cooler
+    // winter: leaves turn a cool grey-green; grass is rimed with a patchy white-blue frost (strongest on tops,
+    // sparkling per texel), so bare grass between the snow drifts reads wintry instead of dead brown
     float3 winter = lerp(luma.xxx, albedo, evergreen ? 0.7 : 0.35) * float3(0.86, 0.9, 0.96);
+    [branch] if (sw.w > 0.01 && !leaves && !evergreen)
+    {
+        float rime = gWaterNoise.SampleLevel(gLinearWrap, wp.xz * 0.37 + wp.y * 0.21 + 0.13, 0).a;
+        float2 tex = floor(frac(uv) * 16.0);
+        float speck = Hash31(float3(tex, dot(floor(wp), float3(1.0, 57.0, 113.0)) + dot(faceN, float3(3.0, 5.0, 7.0)) + 0.5));
+        float frostK = saturate((faceN.y > 0.5 ? 0.8 : 0.6) * lerp(0.7, 1.15, rime));
+        float3 frost = float3(0.72, 0.80, 0.93) * lerp(0.9, 1.08, speck);
+        winter = lerp(winter, frost, frostK);
+    }
     float3 c = spring * sw.x + summer * sw.y + autumn * sw.z + winter * sw.w;
     return lerp(albedo, c, green);
 }
@@ -180,7 +190,7 @@ float4 PSMain(VSOut i, bool frontFace : SV_IsFrontFace) : SV_Target
     [branch] if (tintMask > 0.0) albedo *= lerp(1.0, FoliageTint(wp), tintMask);
     // seasons recolour only what is green relative to its own brightness: blossoms and maple keep their colours
     float seasonGreen = saturate((albedo.g - max(albedo.r, albedo.b)) / max(albedo.g, 1e-3) * 3.0);
-    [branch] if (seasonGreen > 0.0)
+    [branch] if (seasonGreen > 0.0 && gDimAmbient.w < 0.5) // the enclosed layers have no seasons
         albedo = SeasonalFoliage(albedo, wp, seasonGreen, leaves, layer == TEX_SPRUCE_LEAVES, i.uvLayer.xy, faceN);
 
     // ---- Water nearby (height maps): caustics under any water surface, wet shorelines ----

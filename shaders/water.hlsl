@@ -56,12 +56,21 @@ float2 ScreenOffset(float3 dN, float scale)
     return mul(float4(dN, 0.0), gView).xy * float2(1.0, -1.0) * scale;
 }
 
+// Swamp murk at a water point: the camera's swamp factor (gWaterParams.x, eased by the renderer), faded out with
+// distance so open water far away keeps its clear blue.
+float SwampMurk(float3 wp)
+{
+    return gWaterParams.x * (1.0 - smoothstep(110.0, 220.0, length(wp.xz - gCameraPos.xz)));
+}
+// Swamp water is tannin-stained and silty: green-brown, the bed vanishes within a couple of blocks.
+float3 WaterAbsorption(float murk) { return lerp(WATER_ABSORPTION, float3(2.0, 1.6, 2.8), murk); }
+
 // Light entering the water body and scattered back toward the eye. points = point-light diffuse at the surface.
-float3 WaterBodyColor(float sunVis, float skyF, float3 points)
+float3 WaterBodyColor(float sunVis, float skyF, float3 points, float murk)
 {
     float3 lightIn = ShadowLightColor() * saturate(ShadowLightDir().y) * sunVis * 0.6 +
                      gAmbientColor.rgb * AmbientSkyFactor(skyF) + points * 0.8;
-    return WATER_SCATTER * lightIn + 0.0015;
+    return lerp(WATER_SCATTER, float3(0.056, 0.046, 0.014), murk) * lightIn + 0.0015;
 }
 
 // Waterfall impact foam intensity at a point (0 outside the map). impactY = the impact height range
@@ -243,8 +252,9 @@ float3 ShadeSurface(WaterPixel px)
         rD = rawD;
     }
     float rThick = max(LinearDepth(rD) - px.viewZ, 0.0) * rayScale;
-    float3 trans = exp(-WATER_ABSORPTION * rThick);
-    float3 refr = SampleScene(ruv) * trans + WaterBodyColor(px.sunVis, skyF, points) * (1.0 - trans);
+    float murk = SwampMurk(px.wp);
+    float3 trans = exp(-WaterAbsorption(murk) * rThick);
+    float3 refr = SampleScene(ruv) * trans + WaterBodyColor(px.sunVis, skyF, points, murk) * (1.0 - trans);
 
     // lit white water (foam, and the bubbles that make fast water milky)
     float3 foamLit = 0.9 * (lightCol * saturate(dot(px.faceN, Ls) * 0.7 + 0.3) * px.sunVis +
@@ -310,6 +320,8 @@ float3 ShadeFalling(WaterPixel px, float3 N)
     float hx = alongX ? px.dpx.z : px.dpx.x;
     float hy = alongX ? px.dpy.z : px.dpy.x;
     float fallSpeed = 6.0 + 3.0 * min(abs(px.flow.y), 2.0);
+    // the dream realm's falls stream upward off the island rims
+    if (CurrentDimension() == DIM_DREAM) fallSpeed = -fallSpeed;
 
     // long vertical streaks: noise stretched ~10x vertically, two layers falling at different speeds
     const float2 SA = float2(0.45, 0.035), SB = float2(0.95, 0.08), SC = float2(2.1, 0.22);
@@ -332,8 +344,9 @@ float3 ShadeFalling(WaterPixel px, float3 N)
     // translucent water body: distorted view of whatever is behind the curtain
     float2 ruv = px.suv + ScreenOffset(sN - N, 0.04);
     if (LinearDepth(SceneDepthRaw(ruv)) < px.viewZ) ruv = px.suv;
-    float3 trans = exp(-WATER_ABSORPTION * 1.5);
-    float3 water = SampleScene(ruv) * trans + WaterBodyColor(px.sunVis, skyF, points) * (1.0 - trans);
+    float murk = SwampMurk(px.wp);
+    float3 trans = exp(-WaterAbsorption(murk) * 1.5);
+    float3 water = SampleScene(ruv) * trans + WaterBodyColor(px.sunVis, skyF, points, murk) * (1.0 - trans);
     float F = FresnelSchlick(saturate(dot(sN, px.V)), 0.02);
     water = lerp(water, GetSkyColor(reflect(-px.V, sN)) * lerp(0.04, 1.0, skyF), F);
 
@@ -358,7 +371,8 @@ float3 ShadeFromBelow(WaterPixel px)
     float cosI = saturate(dot(px.V, N));
     const float ETA = 1.33;
     float sinT2 = ETA * ETA * (1.0 - cosI * cosI);
-    float3 body = WaterBodyColor(px.sunVis, skyF, gLightCount.x > 0u ? PointLightDiffuse(px.wp, -px.faceN, 0.5) : 0.0);
+    float3 body = WaterBodyColor(px.sunVis, skyF, gLightCount.x > 0u ? PointLightDiffuse(px.wp, -px.faceN, 0.5) : 0.0,
+                                 SwampMurk(px.wp));
     if (sinT2 >= 1.0) return body; // total internal reflection
 
     float cosT = sqrt(1.0 - sinT2);

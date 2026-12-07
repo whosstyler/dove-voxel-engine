@@ -68,16 +68,17 @@ void CubeVertex(uint vid, BoxInstance b, out float3 local, out uint face, out fl
 {
     face = vid / 6u;
     uint k = vid % 6u;
-    // two triangles (0,0)(1,0)(0,1) / (0,1)(1,0)(1,1), clockwise when seen from outside
+    // two triangles (0,0)(1,0)(0,1) / (0,1)(1,0)(1,1) in (T, B); cross(T, B) = -N, so these run
+    // counter-clockwise from outside. Swapping to (B, T) order makes them clockwise = D3D front faces (the same
+    // convention as the chunk mesher: cross(edge1, edge2) = +N).
     float2 c = float2(k == 1u || k == 4u || k == 5u ? 1.0 : 0.0, k == 2u || k == 3u || k == 5u ? 1.0 : 0.0);
-    // a mirroring transform flips the winding: walk the corners the other way round
+    // a mirroring transform flips the winding: then keep the (T, B) order
     float3 c0 = float3(b.r0.x, b.r1.x, b.r2.x), c1 = float3(b.r0.y, b.r1.y, b.r2.y), c2 = float3(b.r0.z, b.r1.z, b.r2.z);
-    if (dot(cross(c0, c1), c2) < 0.0) c = c.yx;
+    if (dot(cross(c0, c1), c2) >= 0.0) c = c.yx;
     uint axis = face >> 1;
     float s = (face & 1u) ? -1.0 : 1.0;
     float3 e[3] = {float3(1, 0, 0), float3(0, 1, 0), float3(0, 0, 1)};
     float3 n = e[axis] * s;
-    // tangents with cross(T, B) = -N: clockwise front faces in D3D's left-handed space
     float3 ej = e[(axis + 1u) % 3u], ek = e[(axis + 2u) % 3u];
     float3 T = s > 0.0 ? ek : ej;
     float3 B = s > 0.0 ? ej : ek;

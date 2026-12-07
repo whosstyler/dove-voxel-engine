@@ -94,14 +94,14 @@ bool UndergroundPalette(Dimension d, DimensionPalette& out)
 {
     switch (d)
     {
-    case Dimension::Crystal: // cool cyan / violet caverns
-        out = {Vec3(0.060f, 0.080f, 0.135f), Vec3(0.035f, 0.050f, 0.090f), 0.018f};
+    case Dimension::Crystal: // cool cyan caverns with a violet hint, clear air for the glints
+        out = {Vec3(0.048f, 0.092f, 0.140f), Vec3(0.024f, 0.060f, 0.098f), 0.016f};
         return true;
-    case Dimension::LostJungle: // teal-green, damp and overgrown
-        out = {Vec3(0.040f, 0.090f, 0.070f), Vec3(0.020f, 0.060f, 0.050f), 0.022f};
+    case Dimension::LostJungle: // bioluminescent teal mist, damp and overgrown
+        out = {Vec3(0.032f, 0.098f, 0.088f), Vec3(0.016f, 0.074f, 0.070f), 0.024f};
         return true;
-    case Dimension::Magma: // deep red-orange, a bright glowing haze
-        out = {Vec3(0.120f, 0.050f, 0.025f), Vec3(0.220f, 0.070f, 0.024f), 0.015f};
+    case Dimension::Magma: // ember-orange glowing haze (the heat shimmer comes from gEnv2.y)
+        out = {Vec3(0.135f, 0.056f, 0.022f), Vec3(0.255f, 0.088f, 0.020f), 0.016f};
         return true;
     case Dimension::Dream: // deep indigo / violet under a starfield
         out = {Vec3(0.070f, 0.050f, 0.130f), Vec3(0.030f, 0.020f, 0.070f), 0.010f};
@@ -379,6 +379,7 @@ struct Renderer::Impl
     bool underground = false;     // enclosed dimension: no sun, sky or clouds
     XMFLOAT4 regionFog{1.0f, 1.0f, 1.0f, 0.0f}; // smoothed toward the region at the camera
     float regionFogTime = -1.0f;
+    float swampMurk = 0.0f; // smoothed: 1 while the camera is in a swamp (murky water)
 
     bool impactsDirty = true;
     std::vector<const GpuChunk*> visible, casters;
@@ -740,13 +741,15 @@ struct Renderer::Impl
 
         // ---- Sun & moon: rises in +X (east) at 0.25, culminates at noon tilted toward +Z, sets in -X ----
         const float angle = (f.timeOfDay - 0.25f) * 2.0f * PI;
-        const float tilt = 0.42f;
+        // Sky realm: a low sun arc (at most ~30 degrees up) keeps the islands in a long golden afternoon.
+        const float tilt = f.dimension == Dimension::Sky ? 1.05f : 0.42f;
         const Vec3 sunDir = Normalize(Vec3(std::cos(angle), std::sin(angle) * std::cos(tilt), std::sin(angle) * std::sin(tilt)));
         const Vec3 moonDir = -sunDir;
         const float elev = sunDir.y;
 
         const float sunIntensity = SmoothStepF(-0.04f, 0.12f, elev);
-        const float warmth = 1.0f - SmoothStepF(0.0f, 0.45f, elev);
+        float warmth = 1.0f - SmoothStepF(0.0f, 0.45f, elev);
+        if (f.dimension == Dimension::Sky) warmth = std::max(warmth, 0.35f); // golden-hour bias, softer light
         const Vec3 sunTint = Lerp(Vec3(1.0f, 0.975f, 0.925f), Vec3(1.0f, 0.63f, 0.36f), warmth);
         // Overcast: same formula as SunCloudAttenuation() in common.hlsli.
         const float cloudAtten = 1.0f - 0.8f * SmoothStepF(0.45f, 1.0f, Clamp(f.cloudCover, 0.0f, 1.0f));
@@ -797,6 +800,9 @@ struct Renderer::Impl
         regionFog.z += (regionTarget.z - regionFog.z) * regionK;
         regionFog.w += (regionTarget.w - regionFog.w) * regionK;
         fc.regionFog = regionFog;
+        const float murkTarget = (f.dimension == Dimension::Surface && f.region == Region::Swamp) ? 1.0f : 0.0f;
+        swampMurk += (murkTarget - swampMurk) * regionK;
+        fc.waterParams = XMFLOAT4(swampMurk, 0.0f, 0.0f, 0.0f);
 
         fc.sunDir = XMFLOAT4(sunDir.x, sunDir.y, sunDir.z, elev);
         fc.sunColor = XMFLOAT4(sunColor.x, sunColor.y, sunColor.z, sunStrength);

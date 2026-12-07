@@ -39,6 +39,7 @@ struct alignas(16) FrameConstants
                                            // w = 1 in the underground dimensions (no sun, sky or clouds)
     DirectX::XMFLOAT4 dimFog;              // rgb = underground fog / void colour, w = its extinction per block
     DirectX::XMFLOAT4 regionFog;           // rgb = mist tint of the camera's region (1 = neutral), w = region haze 0..1
+    DirectX::XMFLOAT4 waterParams;         // x = swamp murk 0..1 (camera in a swamp, eased), yzw = unused
 };
 
 // Mirrors `cbuffer LightsCB : register(b3)` in shaders/common.hlsli.

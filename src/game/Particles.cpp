@@ -35,8 +35,12 @@ enum Acc
     ACC_FIREFLY, ACC_POLLEN, ACC_LEAF, ACC_PETAL_AIR, ACC_SNOW, ACC_POWDER, ACC_SNOW_SPARKLE, ACC_SAND,
     ACC_TUMBLE, ACC_SPRAY, ACC_DUST, ACC_SEED, ACC_BUBBLE, ACC_SPORE, ACC_WISP, ACC_CAVE_DUST, ACC_DRIP,
     ACC_CRYSTAL_SPARKLE, ACC_CRYSTAL_GLOW, ACC_LJ_SPORE, ACC_LJ_FLY, ACC_LJ_MIST, ACC_EMBER, ACC_SMOKE, ACC_ASH,
-    ACC_DREAM_SPARKLE, ACC_DREAM_GLOW, ACC_SKY_WISP, ACC_SKY_SPARKLE, ACC_UW_BUBBLE
+    ACC_DREAM_SPARKLE, ACC_DREAM_GLOW, ACC_SKY_WISP, ACC_SKY_SPARKLE, ACC_UW_BUBBLE, ACC_SKY_STREAK
 };
+
+// Sky realm wind streaks are Sand particles (stretched along their velocity) marked by a white colour; desert sand
+// is never this blue.
+bool IsWindStreak(const Particle& p) { return p.color[2] > 0.95f; }
 
 float Rand01(uint32_t& s)
 {
@@ -992,6 +996,16 @@ struct AmbientSpawner
             Emit(ParticleType::Sparkle, pos, Vec3(Gust().x * 0.2f, Rr(0.0f, 0.1f), Gust().z * 0.2f), Rr(0.07f, 0.15f), Rr(1.0f, 2.2f),
                  1.0f, 0.95f, 0.75f, 1.0f);
         }
+        // Wind streaks: thin, fast white lines racing past with the high-altitude wind.
+        for (int n = Count(ACC_SKY_STREAK, 9.0f * (0.5f + ws)); n > 0; --n)
+        {
+            if (!Room(static_cast<int>(ParticleType::Sand), 45)) break;
+            Vec3 pos;
+            if (!PickAir(4.0f, 26.0f, pos)) continue;
+            const float sp = (10.0f + 6.0f * ws) * Rr(0.8f, 1.25f);
+            Emit(ParticleType::Sand, pos, env.wind * sp + Vec3(0.0f, Rr(-0.15f, 0.15f), 0.0f), Rr(0.05f, 0.08f), Rr(0.7f, 1.3f),
+                 1.0f, 1.0f, 1.0f, Rr(0.16f, 0.3f));
+        }
     }
 
     void Underwater()
@@ -1082,6 +1096,7 @@ struct Sim
     float dt, time, night, day;
     bool surface;       // night/day logic applies (Surface dimension)
     float windScale;    // wind is felt on the surface and in the sky only
+    bool reverseFall = false; // dream realm: spray droplets drift upward like its falls
     bool pushOn = false;
     Vec3 pushCenter, pushVel;
     float pushSpeed = 0.0f;
@@ -1255,7 +1270,7 @@ void Step(Particle& p, Sim& s)
     }
     case ParticleType::Droplet:
     {
-        p.vel.y -= 16.0f * dt;
+        p.vel.y += (s.reverseFall ? 7.0f : -16.0f) * dt;
         p.vel.x *= std::exp(-0.5f * dt);
         p.vel.z *= std::exp(-0.5f * dt);
         p.pos += p.vel * dt;
@@ -1311,6 +1326,12 @@ void Step(Particle& p, Sim& s)
     }
     case ParticleType::Sand:
     {
+        if (IsWindStreak(p)) // rides straight on its own speed: no gravity, no hops, gone at the first island
+        {
+            p.pos += p.vel * dt;
+            if (distant || SolidAt(world, p.pos)) p.life = 0.0f;
+            break;
+        }
         const Vec3 w = s.Wind(p.pos) * 1.8f + Vec3(0.0f, 0.0f, 0.0f);
         s.Disturb(p, 2.0f, 0.35f);
         p.vel.x += (w.x - p.vel.x) * (1.0f - std::exp(-1.6f * dt));
@@ -1484,7 +1505,8 @@ void ParticleSystem::Update(const World& world, const Vec3& cameraPos, float dt)
         {
             float a = RandRange(m_rng, 0.0f, 2.0f * PI);
             float out = RandRange(m_rng, 0.5f, 1.6f);
-            Vec3 v(std::cos(a) * out, RandRange(m_rng, -4.0f, -1.0f), std::sin(a) * out);
+            Vec3 v(std::cos(a) * out, RandRange(m_rng, -4.0f, -1.0f) * (m_env.dimension == Dimension::Dream ? -1.0f : 1.0f),
+                   std::sin(a) * out);
             Vec3 p = e + Vec3(std::cos(a) * 0.55f, RandRange(m_rng, -0.5f, 0.5f), std::sin(a) * 0.55f);
             Push(DropletParticle(m_rng, p, v));
         }
@@ -1498,6 +1520,7 @@ void ParticleSystem::Update(const World& world, const Vec3& cameraPos, float dt)
     Sim sim{world, m_env, cameraPos, dt, m_time, m_night, m_day, m_env.dimension == Dimension::Surface,
             (m_env.dimension == Dimension::Surface || m_env.dimension == Dimension::Sky) ? 1.0f : 0.15f};
     const Vec3 pv(m_env.playerVel.x, 0.0f, m_env.playerVel.z);
+    sim.reverseFall = m_env.dimension == Dimension::Dream;
     sim.pushSpeed = Length(pv);
     sim.pushOn = sim.pushSpeed > 0.8f && dt > 0.0f;
     sim.pushVel = pv;

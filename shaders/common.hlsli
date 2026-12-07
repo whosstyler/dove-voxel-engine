@@ -31,6 +31,7 @@ cbuffer FrameCB : register(b0)
     float4 gDimAmbient;    // rgb ambient of an enclosed dimension (applies without sky light), w 1 = underground dim
     float4 gDimFog;        // rgb fog / void colour of an underground dimension, w fog extinction per block
     float4 gRegionFog;     // rgb mist tint of the region at the camera (1 = neutral), w region haze 0..1 (desert dust)
+    float4 gWaterParams;   // x swamp murk 0..1 (camera in a swamp: murky green-brown water), yzw unused
 };
 
 // Dynamic point lights (src/render/RenderBox.h PointLight), the nearest MAX_POINT_LIGHTS to the camera, chosen and

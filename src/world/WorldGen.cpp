@@ -268,6 +268,9 @@ struct WorldGen::Impl final : surface::TerrainSource
     std::unique_ptr<surface::StructureLayout> layout;
 
     float TerrainHeight(float x, float z, Climate& c) const;
+    // Continentalness at (x, z) given its domain-warped position (wx, wz); ContinentAt warps it itself.
+    float Continent(float x, float z, float wx, float wz) const;
+    float ContinentAt(float x, float z) const;
     LakeInfo ComputeLake(int gx, int gz) const;
     LakeInfo Lake(LakeCache& cache, int gx, int gz) const;
     float LakeDn(const LakeInfo& lake, float x, float z) const;
@@ -293,15 +296,27 @@ struct WorldGen::Impl final : surface::TerrainSource
     void Generate(Chunk& chunk) const;
 };
 
+float WorldGen::Impl::Continent(float x, float z, float wx, float wz) const
+{
+    // Gentle bias toward land around the origin so the default spawn is not in an ocean.
+    float spawnBias = 0.35f * std::exp(-(x * x + z * z) * (1.0f / (1000.0f * 1000.0f)));
+    return Clamp(nCont.Fbm2(wx / 1600.0f, wz / 1600.0f, 5) * 1.8f + 0.08f + spawnBias, -1.0f, 1.0f);
+}
+
+float WorldGen::Impl::ContinentAt(float x, float z) const
+{
+    float wx = x, wz = z;
+    nWarp.Warp2(wx, wz, 70.0f, 1.0f / 450.0f, 3);
+    return Continent(x, z, wx, wz);
+}
+
 float WorldGen::Impl::TerrainHeight(float x, float z, Climate& c) const
 {
     // Shared domain warp so coastlines and mountain ranges meander instead of following noise blobs.
     float wx = x, wz = z;
     nWarp.Warp2(wx, wz, 70.0f, 1.0f / 450.0f, 3);
 
-    // Gentle bias toward land around the origin so the default spawn is not in an ocean.
-    float spawnBias = 0.35f * std::exp(-(x * x + z * z) * (1.0f / (1000.0f * 1000.0f)));
-    c.cont = Clamp(nCont.Fbm2(wx / 1600.0f, wz / 1600.0f, 5) * 1.8f + 0.08f + spawnBias, -1.0f, 1.0f);
+    c.cont = Continent(x, z, wx, wz);
     c.ero = Clamp(nEro.Fbm2(wx / 1000.0f, wz / 1000.0f, 4) * 1.8f, -1.0f, 1.0f);
     c.pv = nPV.Ridged2(wx / 460.0f, wz / 460.0f, 5);
     c.temp = nTemp.Fbm2(x / 1400.0f, z / 1400.0f, 3) * 1.8f + 0.05f * nDetail.Simplex2(x / 37.0f, z / 37.0f);
@@ -389,6 +404,25 @@ float WorldGen::Impl::TerrainHeight(float x, float z, Climate& c) const
             target = SEA_LEVEL + 1.0f + std::max(0.0f, h - SEA_LEVEL - 1.0f) * std::pow(t, p);
         }
         if (target < h) h = Lerp(h, target, rs);
+    }
+
+    // Ocean shelf: continentalness changes so slowly that the curve alone leaves the sea a few blocks deep for
+    // hundreds of blocks. Estimate the distance to the coast contour (cont ~ COAST, h ~ SEA_LEVEL) from the local
+    // gradient and let the sea floor ease down to ~25 blocks deep over the first ~60 blocks: a gentle beach
+    // slope, then a real shelf. Seamless: at cont = COAST the shelf is at sea level, and from cont = -0.44 on the
+    // curve itself is deeper than the shelf can get. The gradient is a wide central difference: the finest noise
+    // octave (~100 blocks) barely moves cont but would dominate a local slope and make shoals mid-sea.
+    constexpr float COAST = -0.064f;
+    if (c.cont < COAST && c.cont > -0.44f)
+    {
+        constexpr float STEP = 40.0f;
+        const float gx = (ContinentAt(x + STEP, z) - ContinentAt(x - STEP, z)) / (2.0f * STEP);
+        const float gz = (ContinentAt(x, z + STEP) - ContinentAt(x, z - STEP)) / (2.0f * STEP);
+        const float grad = std::max(std::sqrt(gx * gx + gz * gz), 3e-4f); // flat saddles: assume a gentle slope
+        const float dist = (COAST - c.cont) / grad;
+        const float s = Clamp((dist - 3.0f) / 58.0f, 0.0f, 1.0f);
+        const float shelf = static_cast<float>(SEA_LEVEL) - 25.0f * s * s * (3.0f - 2.0f * s);
+        h = std::min(h, shelf);
     }
     return h;
 }
