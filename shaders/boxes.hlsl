@@ -238,6 +238,9 @@ float4 PSMain(BoxOut i) : SV_Target
         float3 bounce = gSunColor.rgb * saturate(gSunDir.y) * 0.07 * float3(0.95, 0.82, 0.62) * (1.0 - up);
         float3 ambient = (gAmbientColor.rgb * lerp(0.62, 1.0, up) + bounce) * AmbientSkyFactor(skyVis) * ambientScale;
         ambient += float3(0.016, 0.017, 0.021); // never pitch black in a cave
+#ifdef BOX_VIEW
+        ambient = max(ambient, float3(0.07, 0.065, 0.06)); // the held item stays readable at night
+#endif
         float3 points = gLightCount.x > 0u ? PointLightDiffuse(wp + N * 0.02, N, 0.15) : 0.0;
 
         // ---- Rain: darker, glossier where the sky reaches ----
