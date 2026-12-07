@@ -1,4 +1,4 @@
-// Composite + tonemap: HDR scene * SSAO + god rays + bloom, underwater distortion/tint, exposure, ACES filmic
+// Composite + tonemap: HDR scene * SSAO + god rays + bloom, underwater distortion/tint, exposure, PBR Neutral
 // tonemap, colour grading, vignette. Output is sRGB-encoded (with dither) into an 8-bit UNORM target that FXAA reads.
 #include "post_common.hlsli"
 
@@ -12,17 +12,23 @@ StructuredBuffer<float4> gExposure : register(t5);
 // gP0: x = bloom intensity, y = SSAO strength, z = god-ray strength, w = unused
 // gP1: xy = half-res size, zw = 1 / half-res size
 
-// Narrow ACES fit (Stephen Hill / MJP): sRGB -> AP1-ish matrices around the RRT+ODT polynomial.
-static const float3x3 ACES_IN = float3x3(0.59719, 0.35458, 0.04823, 0.07600, 0.90834, 0.01566, 0.02840, 0.13383, 0.83777);
-static const float3x3 ACES_OUT = float3x3(1.60475, -0.53108, -0.07367, -0.10208, 1.10813, -0.00605, -0.00327, -0.07276, 1.07602);
-
-float3 ACESFilm(float3 c)
+// Khronos PBR Neutral: linear up to ~0.76 with only a tiny toe, then a smooth shoulder that desaturates
+// towards white. Unlike the ACES fit (whose toe darkens everything below ~0.1 by 3x) it keeps shaded
+// faces readable and block colours true, which suits the bright, saturated voxel look.
+float3 PBRNeutral(float3 c)
 {
-    c = mul(ACES_IN, c);
-    float3 a = c * (c + 0.0245786) - 0.000090537;
-    float3 b = c * (0.983729 * c + 0.4329510) + 0.238081;
-    c = a / b;
-    return saturate(mul(ACES_OUT, c));
+    const float START = 0.8 - 0.04;
+    const float DESAT = 0.15;
+    float x = min(c.r, min(c.g, c.b));
+    float offset = x < 0.08 ? x - 6.25 * x * x : 0.04;
+    c -= offset;
+    float peak = max(c.r, max(c.g, c.b));
+    if (peak < START) return c;
+    const float d = 1.0 - START;
+    float newPeak = 1.0 - d * d / (peak + d - START);
+    c *= newPeak / peak;
+    float g = 1.0 - 1.0 / (DESAT * (peak - newPeak) + 1.0);
+    return lerp(c, newPeak.xxx, g);
 }
 
 // Depth-aware bilinear upsample of the half-res AO.
@@ -97,20 +103,20 @@ float4 PSMain(PostVSOut i) : SV_Target
     c = max(c, 0.0);
     if (any(isnan(c)) || any(isinf(c))) c = 0.0;
 
-    float3 mapped = ACESFilm(c * 1.1);
+    float3 mapped = saturate(PBRNeutral(c));
 
     // Colour grading: cool shadows, warm highlights, gentle S-curve contrast and a touch of saturation.
     float lum = PostLuma(mapped);
-    mapped *= lerp(float3(0.97, 0.99, 1.04), float3(1.0, 1.0, 1.0), smoothstep(0.0, 0.25, lum));
+    mapped *= lerp(float3(0.985, 0.995, 1.02), float3(1.0, 1.0, 1.0), smoothstep(0.0, 0.25, lum));
     mapped *= lerp(float3(1.0, 1.0, 1.0), float3(1.045, 1.0, 0.925), smoothstep(0.45, 1.0, lum));
-    mapped = lerp(mapped, mapped * mapped * (3.0 - 2.0 * mapped), 0.16);
+    mapped = lerp(mapped, mapped * mapped * (3.0 - 2.0 * mapped), 0.08);
     lum = PostLuma(mapped);
-    mapped = lerp(float3(lum, lum, lum), mapped, uw > 0.5 ? 1.0 : 1.10);
+    mapped = saturate(lerp(float3(lum, lum, lum), mapped, uw > 0.5 ? 1.0 : 1.2));
 
     // Vignette (aspect corrected, stronger underwater).
     float2 q = (i.uv - 0.5) * float2(gScreenSize.x / gScreenSize.y, 1.0);
     float r2 = dot(q, q);
-    float vig = 1.0 - (uw > 0.5 ? 0.55 : 0.30) * smoothstep(0.10, 0.95, r2 * 1.35);
+    float vig = 1.0 - (uw > 0.5 ? 0.55 : 0.22) * smoothstep(0.10, 0.95, r2 * 1.35);
     mapped *= vig;
 
     // sRGB-encode with triangular dither so sky gradients don't band; FXAA works on this perceptual space.

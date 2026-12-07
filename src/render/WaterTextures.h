@@ -17,8 +17,10 @@ constexpr float WATER_NOISE_SLOPE_RANGE = 24.0f;
 bool CreateWaterNoiseTexture(ID3D11Device* device, ID3D11ShaderResourceView** outSrv);
 
 // Camera-centred map of where waterfalls land (bound at t5 for the water shader), one texel per block:
-// r = foam intensity falling off around each impact, g = impact height / 255. Rebuilt on the CPU only
-// when the impact set changes or the camera moves to another 32-block cell.
+// r = foam intensity falling off around each impact, g / b = lowest / highest impact height / 255 among
+// the impacts reaching the texel (a cascade over a stepped cliff lands on many ledges at different heights;
+// all of them churn white). Rebuilt on the CPU only when the impact set changes or the camera moves to
+// another 32-block cell.
 class FoamMap
 {
 public:

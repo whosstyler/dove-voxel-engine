@@ -7,7 +7,8 @@
 //             impact foam. Falling water (VFLAG_FALLING side faces): fast streaming white water.
 //             Surfaces seen from below: Snell's window with total internal reflection.
 // Resources: t1 shadow maps, t2 scene colour copy, t3 scene depth copy (both taken before water),
-//            t4 water noise, t5 waterfall impact foam map (r = intensity, g = impact height / 255).
+//            t4 water noise, t5 waterfall impact foam map (r = intensity, g / b = lowest / highest impact
+//            height / 255 of the impacts reaching the texel).
 #include "chunk_common.hlsli"
 #include "lighting.hlsli"
 
@@ -62,15 +63,19 @@ float3 WaterBodyColor(float sunVis, float skyF)
     return WATER_SCATTER * lightIn + 0.0015;
 }
 
-// Waterfall impact foam intensity at a point (0 outside the map or far above/below the impact height).
-float ImpactFoam(float3 wp, out float impactY)
+// Waterfall impact foam intensity at a point (0 outside the map). impactY = the impact height range
+// nearest to the point (x = lowest impact, y = the range clamped to the point's height, so a cascade's
+// ledges between its lowest and highest impact all count as impact zones).
+float ImpactFoam(float3 wp, out float2 impactY)
 {
     float2 uv = (wp.xz - gFoamMap.xy) * gFoamMap.z;
     impactY = -1000.0;
     if (any(uv <= 0.0) || any(uv >= 1.0)) return 0.0;
-    float2 m = gFoamMapTex.SampleLevel(gLinearClamp, uv, 0).rg;
-    impactY = m.g * 255.0;
-    return m.r;
+    float3 m = gFoamMapTex.SampleLevel(gPointClamp, uv, 0).rgb;
+    float intensity = gFoamMapTex.SampleLevel(gLinearClamp, uv, 0).r;
+    float lo = m.g * 255.0, hi = max(m.b * 255.0, lo);
+    impactY = float2(lo, clamp(wp.y, lo, hi));
+    return intensity;
 }
 
 // Surface normal of a top face: wind swell + cross chop + flow-mapped detail (two phases half a cycle
@@ -113,7 +118,7 @@ float3 SurfaceNormal(float3 wp, float3 dpx, float3 dpy, float2 flow, out float f
     {
         float2 along = flow / speed;
         float2 across = float2(-along.y, along.x);
-        const float2 FS = float2(0.9, 0.2); // (across, along) frequency
+        const float2 FS = float2(0.9, 0.3); // (across, along) frequency
         float2 p0 = xz - adv * (ph0 * CYCLE);
         float2 p1 = xz - adv * (ph1 * CYCLE);
         float2 fgx = float2(dot(gx, across), dot(gx, along)) * FS;
@@ -214,7 +219,11 @@ float3 ShadeSurface(WaterPixel px)
     float thick = max(LinearDepth(rawD) - px.viewZ, 0.0) * rayScale;
     float vertDepth = thick * saturate(dot(px.V, px.faceN)); // approximate depth below the surface
 
-    float2 ruv = px.suv + ScreenOffset(N - px.faceN, 0.5 * saturate(thick * 0.35) / max(1.0, px.viewZ * 0.08));
+    // fast shallow flow has strong ripple normals over a nearby bed: keep its refraction shift small or
+    // the bed smears into long streaks
+    float flowSpeed = length(px.flow);
+    float2 ruv = px.suv + ScreenOffset(N - px.faceN, 0.5 * saturate(thick * 0.35) / max(1.0, px.viewZ * 0.08) /
+                                                     (1.0 + 3.0 * saturate(flowSpeed)));
     float rD = SceneDepthRaw(ruv);
     if (LinearDepth(rD) < px.viewZ) // the shifted sample is in front of the water: don't leak it
     {
@@ -224,6 +233,12 @@ float3 ShadeSurface(WaterPixel px)
     float rThick = max(LinearDepth(rD) - px.viewZ, 0.0) * rayScale;
     float3 trans = exp(-WATER_ABSORPTION * rThick);
     float3 refr = SampleScene(ruv) * trans + WaterBodyColor(px.sunVis, skyF) * (1.0 - trans);
+
+    // lit white water (foam, and the bubbles that make fast water milky)
+    float3 foamLit = 0.9 * (lightCol * saturate(dot(px.faceN, Ls) * 0.7 + 0.3) * px.sunVis + gAmbientColor.rgb * skyF + 0.01);
+    // fast flow is full of bubbles: a milky turquoise body instead of a clear view of the bed
+    float aerated = top ? saturate(flowSpeed * 0.8 - 0.1) * 0.5 : 0.0;
+    refr = lerp(refr, foamLit * float3(0.55, 0.8, 0.82) * 0.7, aerated);
 
     // ---- Reflection: SSR, falling back to the sky (dimmed where the sky is occluded) ----
     float3 Nr = normalize(lerp(px.faceN, N, 0.6));
@@ -256,13 +271,12 @@ float3 ShadeSurface(WaterPixel px)
     float waves = 0.5 + 0.5 * sin(vertDepth * 11.0 - t * 2.2 + foamA * 6.0); // bands lapping at the shore
     float shoreFoam = saturate((shore * 1.25 - (1.0 - foamA)) * 3.0) * lerp(0.55, 1.0, waves);
 
-    float impactY;
-    float impact = ImpactFoam(px.wp, impactY) * saturate(1.0 - abs(px.wp.y - impactY) / 2.5);
+    float2 impactY;
+    float impact = ImpactFoam(px.wp, impactY) * saturate(1.0 - abs(px.wp.y - impactY.y) / 2.5);
     float churn = 0.5 + 0.5 * sin(t * 7.0 + foamB * 9.0);
     float impactFoam = saturate((impact * 1.5 - (1.0 - foamB)) * 2.5) * lerp(0.7, 1.0, churn) + impact * 0.3;
 
     float foam = saturate(shoreFoam + impactFoam + flowFoam);
-    float3 foamLit = 0.9 * (lightCol * saturate(dot(px.faceN, Ls) * 0.7 + 0.3) * px.sunVis + gAmbientColor.rgb * skyF + 0.01);
     return lerp(color, foamLit, foam);
 }
 
@@ -293,9 +307,9 @@ float3 ShadeFalling(WaterPixel px, float3 N)
     float foam = 0.18 + 0.82 * smoothstep(0.45, 0.95, streak);
 
     // the curtain breaks up into solid white water just above the impact
-    float impactY;
+    float2 impactY;
     float impact = ImpactFoam(px.wp, impactY);
-    foam = saturate(foam + impact * saturate(1.0 - (px.wp.y - impactY) / 3.0) * 0.8);
+    foam = saturate(foam + impact * saturate(1.0 - (px.wp.y - impactY.x) / 3.0) * 0.8);
 
     float3 sN = normalize(N + tangent * ((a.r - 0.5) * 0.6 + (c.r - 0.5) * 0.4) + float3(0.0, 1.0, 0.0) * (b.g - 0.5) * 0.3);
 
@@ -357,6 +371,14 @@ float4 PSMain(VSOut i, bool frontFace : SV_IsFrontFace) : SV_Target
     px.sunVis = ShadowFactor(px.wp, facing, px.viewZ) * smoothstep(0.0, 0.2, px.sky);
 
     bool falling = (i.flags & VFLAG_FALLING) != 0 && abs(px.faceN.y) < 0.5;
+    // side faces of still water on a cascade's ledges (inside the impact zone) spill over like the
+    // falling columns around them instead of showing flat foam
+    [branch] if (!falling && abs(px.faceN.y) < 0.5)
+    {
+        float2 impactY;
+        float impact = ImpactFoam(px.wp, impactY);
+        falling = impact > 0.25 && px.wp.y > impactY.x - 0.5 && px.wp.y < impactY.y + 1.5;
+    }
     float3 color;
     [branch] if (falling) color = ShadeFalling(px, facing);
     else if (frontFace) color = ShadeSurface(px);

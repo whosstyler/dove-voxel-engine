@@ -106,7 +106,9 @@ void ScanSlice(const World& world, ScanState& st)
                 bool belowSolid = GetBlockInfo(below).solid;
                 if (!WaterIsFalling(meta))
                 {
-                    if (belowWater || belowSolid) break; // plain lake / river body
+                    // Plain lake / river body. Still or flowing water above a falling column (the lip of
+                    // a waterfall, where the stream spills over the edge) keeps the walk going.
+                    if (belowSolid || (belowWater && !belowFalling)) break;
                     continue;
                 }
                 // Falling water block.

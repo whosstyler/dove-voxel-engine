@@ -50,7 +50,8 @@ float4 PSMain(PostVSOut i) : SV_Target
 
     float sunI = SkySunIntensity();
     float3 tint = SkySunTransmit(s.y, 0.8) * sunI;
-    // Stronger when looking towards the sun, softly falling off with screen distance.
-    float falloff = 1.0 / (1.0 + distSun * distSun * 3.0);
-    return float4(tint * acc * falloff * vis * gP0.x, 1.0);
+    // Stronger when looking towards the sun, falling off with screen distance. Kept subtle: over open sky
+    // the mask is all bright, so this mostly adds a uniform glow on top of the sky's own Mie halo.
+    float falloff = 1.0 / (1.0 + distSun * distSun * 6.0);
+    return float4(tint * acc * falloff * vis * gP0.x * 0.4, 1.0);
 }

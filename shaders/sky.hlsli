@@ -16,7 +16,7 @@
 // with T_sun the sun light after its own (reddening) path through the atmosphere.
 
 static const float3 SKY_TAU_R = float3(0.056, 0.130, 0.320); // Rayleigh optical depth at zenith (rgb)
-static const float SKY_TAU_M = 0.022;                        // Mie (haze) optical depth at zenith
+static const float SKY_TAU_M = 0.015;                        // Mie (haze) optical depth at zenith (low: clear, deep-blue sky)
 static const float SKY_GAIN = 10.0;                          // in-scattering gain (units: sun intensity -> radiance)
 static const float SKY_REF_SUN = 3.0;                        // nominal noon sun intensity, for terms that must not vanish
                                                              // together with gSunColor (twilight glow)
@@ -89,7 +89,12 @@ float3 GetSkyColor(float3 dir)
     // Scattering points near the horizon are low, where the sun's light has crossed a longer path.
     float kSun = lerp(0.24, 0.9, exp(-mu * 4.0));
     float3 sunT = SkySunTransmit(s.y, kSun);
+    // Single scattering lit by a reddened sun turns the blue sky green-grey at mid sun heights; in reality
+    // multiple scattering keeps it blue. Keep only part of the hue shift until the sun nears the horizon.
+    sunT = lerp(SkyLuma(sunT).xxx, sunT, lerp(1.0, 0.2, smoothstep(0.04, 0.3, s.y)));
     float3 col = ratio * (1.0 - Fex) * sunT * sunI * SKY_GAIN;
+    // Multiple scattering whitens the low sky; single scattering alone leaves a cyan horizon band.
+    col = lerp(col, SkyLuma(col) * float3(0.88, 0.96, 1.10), exp(-mu * 7.0) * 0.38);
 
     col += SkyTwilight(v, mu);
 
@@ -129,15 +134,15 @@ float3 ApplyFog(float3 color, float3 worldPos)
         float3 deep = float3(0.020, 0.200, 0.270) * 1.6;
         float3 shallow = float3(0.060, 0.330, 0.360) * 1.6;
         float3 fogCol = lerp(deep, shallow, exp(-depth * 0.08)) * light;
-        float f = 1.0 - exp(-d * 0.075);
+        float f = 1.0 - exp(-d * 0.05);
         f = max(f, smoothstep(fogStart, fogEnd, d));
         // Light is absorbed with distance: red first, then green.
-        float3 absorb = exp(-d * float3(0.14, 0.045, 0.030));
+        float3 absorb = exp(-d * float3(0.10, 0.035, 0.025));
         return lerp(color * absorb, fogCol, f);
     }
 
-    // Per-block haze coefficient: gFogParams.z (nominal 0.012) scales the default 0.0022.
-    float hazeCoef = 0.0014 * (gFogParams.z > 0.0 ? clamp(gFogParams.z / 0.012, 0.25, 4.0) : 1.0);
+    // Per-block haze coefficient: gFogParams.z (nominal 0.012) scales the default 0.0009.
+    float hazeCoef = 0.0009 * (gFogParams.z > 0.0 ? clamp(gFogParams.z / 0.012, 0.25, 4.0) : 1.0);
 
     // Aerial perspective: exponential haze with distance.
     float tau = hazeCoef * d;
@@ -147,7 +152,7 @@ float3 ApplyFog(float3 color, float3 worldPos)
     float vy = v.y;
     float x = clamp(b * vy * d, -20.0, 20.0);
     float seg = abs(vy) < 1e-3 ? d : (1.0 - exp(-x)) / (b * vy);
-    tau += hazeCoef * 3.5 * exp(-b * h0) * seg;
+    tau += hazeCoef * 2.5 * exp(-b * h0) * seg;
     float f = 1.0 - exp(-tau);
     // Fully fogged at the render distance edge so chunk pop-in is hidden.
     float edge = smoothstep(fogStart, fogEnd, d);
@@ -159,8 +164,10 @@ float3 ApplyFog(float3 color, float3 worldPos)
     float3 s = gSunDir.xyz;
     float cs = saturate(dot(v, s));
     float sunI = SkySunIntensity();
-    float3 glow = SkySunTransmit(s.y, 0.5) * sunI * (0.5 * pow(cs, 10.0) + 0.1 * pow(cs, 3.0)) * 0.30;
-    fogCol += glow * smoothstep(-0.05, 0.1, s.y);
+    float3 glow = SkySunTransmit(s.y, 0.5) * sunI * (0.5 * pow(cs, 10.0) + 0.1 * pow(cs, 3.0)) * 0.15;
+    // Faded out towards the render-distance edge, where the fogged terrain must match the sky behind it
+    // exactly (no glowing band in front of the sunset sky).
+    fogCol += glow * smoothstep(-0.05, 0.1, s.y) * (1.0 - edge);
 
     return lerp(color, fogCol, f);
 }

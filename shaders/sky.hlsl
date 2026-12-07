@@ -271,7 +271,10 @@ float3 SunDisc(float3 dir, out float coverage)
         float limb = 1.0 - 0.65 * (1.0 - mu); // limb darkening
         float edge = smoothstep(1.0, 0.92, r);
         coverage = edge;
-        col += sunT * limb * edge * (SkyLuma(sunT) * 0.6 + 0.4) * 12.0 * max(sunI, 0.5);
+        // Low sun: the disc is reddened like the sky around it, so lift it (x4 at the horizon) to stay the
+        // brightest thing in the frame instead of a dull orange ball inside the horizon glow.
+        float lowSun = 1.0 + 3.0 * (1.0 - smoothstep(0.0, 0.25, s.y));
+        col += sunT * limb * edge * (SkyLuma(sunT) * 0.6 + 0.4) * 12.0 * max(sunI, 0.5) * lowSun;
     }
     // Bloom-friendly halo: tight bright core plus broad glow.
     float a2 = ang * ang;

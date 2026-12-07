@@ -6,6 +6,7 @@
 #include <dxgi1_6.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -201,6 +202,12 @@ struct Renderer::Impl
     ChunkRenderer chunks;
     bool impactsDirty = true;
     std::vector<const GpuChunk*> visible, casters;
+
+    // VOXEL_STATS=N (env): log the average / worst frame time over every N frames (default 240).
+    int statsEvery = -1; // -1 = not read yet, 0 = off
+    int statsFrames = 0;
+    double statsSumMs = 0.0, statsMaxMs = 0.0;
+    std::chrono::steady_clock::time_point statsLast{};
     Frustum frustum;
 
     SkyRenderer sky;
@@ -554,16 +561,18 @@ struct Renderer::Impl
         const float sunIntensity = SmoothStepF(-0.04f, 0.12f, elev);
         const float warmth = 1.0f - SmoothStepF(0.0f, 0.45f, elev);
         const Vec3 sunTint = Lerp(Vec3(1.0f, 0.975f, 0.925f), Vec3(1.0f, 0.63f, 0.36f), warmth);
-        const Vec3 sunColor = sunTint * (3.0f * sunIntensity);
-        const float moonIntensity = 0.12f * SmoothStepF(-0.04f, 0.12f, moonDir.y);
+        const Vec3 sunColor = sunTint * (2.7f * sunIntensity);
+        const float moonIntensity = 0.2f * SmoothStepF(-0.04f, 0.12f, moonDir.y);
         const float dayFactor = SmoothStepF(-0.12f, 0.18f, elev);
 
-        Vec3 ambient = Lerp(Vec3(0.02f, 0.03f, 0.055f), Vec3(0.45f, 0.58f, 0.80f), dayFactor);
+        // Sky fill: strong enough that shadowed faces keep their colour (about a third of direct sun),
+        // tinted blue but not so much that shade turns navy.
+        Vec3 ambient = Lerp(Vec3(0.035f, 0.05f, 0.095f), Vec3(0.80f, 0.89f, 1.06f), dayFactor);
         const float sunset = (1.0f - SmoothStepF(0.0f, 0.35f, std::fabs(elev))) * dayFactor;
         ambient = ambient * Lerp(Vec3(1.0f, 1.0f, 1.0f), Vec3(1.12f, 0.86f, 0.74f), sunset * 0.6f);
 
         fc.sunDir = XMFLOAT4(sunDir.x, sunDir.y, sunDir.z, elev);
-        fc.sunColor = XMFLOAT4(sunColor.x, sunColor.y, sunColor.z, sunIntensity * 3.0f);
+        fc.sunColor = XMFLOAT4(sunColor.x, sunColor.y, sunColor.z, sunIntensity * 2.7f);
         fc.moonDir = XMFLOAT4(moonDir.x, moonDir.y, moonDir.z, moonIntensity);
         fc.ambientColor = XMFLOAT4(ambient.x, ambient.y, ambient.z, 0.0f);
 
@@ -579,7 +588,7 @@ struct Renderer::Impl
         // ---- Everything else ----
         fc.cameraPos = XMFLOAT4(f.eye.x, f.eye.y, f.eye.z, f.time);
         const float fogEnd = std::max(static_cast<float>(f.renderDistanceChunks) * 16.0f - 12.0f, 32.0f);
-        fc.fogParams = XMFLOAT4(fogEnd * 0.55f, fogEnd, 0.012f, f.underwater ? 1.0f : 0.0f);
+        fc.fogParams = XMFLOAT4(fogEnd * 0.72f, fogEnd, 0.012f, f.underwater ? 1.0f : 0.0f);
         fc.screenSize = XMFLOAT4(static_cast<float>(width), static_cast<float>(height), 1.0f / width, 1.0f / height);
         fc.timeParams = XMFLOAT4(f.timeOfDay, dayFactor, NEAR_PLANE, farZ);
         fc.selection = XMFLOAT4(static_cast<float>(f.selection[0]), static_cast<float>(f.selection[1]),
@@ -1006,6 +1015,29 @@ void Renderer::RenderFrame(const FrameParams& frame, const std::vector<Particle>
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
         LogError("GPU device lost (reason 0x%08X)", static_cast<unsigned>(r.device->GetDeviceRemovedReason()));
     r.DrainDebugMessages();
+
+    if (r.statsEvery < 0)
+    {
+        const char* env = std::getenv("VOXEL_STATS");
+        r.statsEvery = env ? std::max(1, std::atoi(env) > 0 ? std::atoi(env) : 240) : 0;
+        r.statsLast = std::chrono::steady_clock::now();
+    }
+    else if (r.statsEvery > 0)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - r.statsLast).count();
+        r.statsLast = now;
+        r.statsSumMs += ms;
+        r.statsMaxMs = std::max(r.statsMaxMs, ms);
+        if (++r.statsFrames >= r.statsEvery)
+        {
+            const double avg = r.statsSumMs / r.statsFrames;
+            LogInfo("stats: %.2f ms avg (%.0f fps), %.2f ms worst over %d frames; %zu chunks drawn, %zu particles",
+                    avg, 1000.0 / avg, r.statsMaxMs, r.statsFrames, r.visible.size(), particles.size());
+            r.statsFrames = 0;
+            r.statsSumMs = r.statsMaxMs = 0.0;
+        }
+    }
 }
 
 bool Renderer::ReloadShaders()

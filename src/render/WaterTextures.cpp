@@ -136,12 +136,12 @@ bool FoamMap::Init(ID3D11Device* device)
     desc.Width = desc.Height = SIZE;
     desc.MipLevels = 1;
     desc.ArraySize = 1;
-    desc.Format = DXGI_FORMAT_R8G8_UNORM;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    m_pixels.assign(SIZE * SIZE * 2, 0);
-    D3D11_SUBRESOURCE_DATA init{m_pixels.data(), SIZE * 2, 0};
+    m_pixels.assign(SIZE * SIZE * 4, 0);
+    D3D11_SUBRESOURCE_DATA init{m_pixels.data(), SIZE * 4, 0};
     if (FAILED(device->CreateTexture2D(&desc, &init, m_tex.GetAddressOf()))) return false;
     if (FAILED(device->CreateShaderResourceView(m_tex.Get(), nullptr, m_srv.GetAddressOf()))) return false;
     m_valid = false;
@@ -179,14 +179,20 @@ void FoamMap::Update(ID3D11DeviceContext* ctx, const ChunkRenderer& chunks, cons
                 if (k <= 0.0f) continue;
                 k = k * k * (3.0f - 2.0f * k);
                 const uint8_t v = ToUnorm8(k);
-                uint8_t* p = &m_pixels[(tz * SIZE + tx) * 2];
-                if (v > p[0])
+                if (v == 0) continue;
+                uint8_t* p = &m_pixels[(tz * SIZE + tx) * 4];
+                if (p[0] == 0)
                 {
-                    p[0] = v;
-                    p[1] = height;
+                    p[1] = p[2] = height;
                 }
+                else
+                {
+                    p[1] = std::min(p[1], height);
+                    p[2] = std::max(p[2], height);
+                }
+                p[0] = std::max(p[0], v);
             }
         }
     }
-    ctx->UpdateSubresource(m_tex.Get(), 0, nullptr, m_pixels.data(), SIZE * 2, 0);
+    ctx->UpdateSubresource(m_tex.Get(), 0, nullptr, m_pixels.data(), SIZE * 4, 0);
 }

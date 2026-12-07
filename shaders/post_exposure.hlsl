@@ -37,8 +37,8 @@ void CSMain(uint tid : SV_GroupIndex)
         float avg = exp2(sSum[0].x / max(sSum[0].y, 1e-4));
         float day = gTimeParams.y;
         // Target key: what average luminance should map to. Darker at night so night stays night.
-        float key = lerp(0.055, 0.19, day);
-        float target = clamp(key / max(avg, 1e-4), 0.30, 7.0);
+        float key = lerp(0.07, 0.2, day);
+        float target = clamp(key / max(avg, 1e-4), 0.30, 10.0);
         float4 st = gState[0];
         float now = gCameraPos.w;
         float dt = clamp(now - st.y, 0.0, 0.25);

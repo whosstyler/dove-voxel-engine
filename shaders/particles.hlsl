@@ -105,7 +105,7 @@ float4 PSMain(VSOut i) : SV_Target
     {
         float disk = saturate(1.0 - r2);
         float n = gWaterNoise.SampleLevel(gLinearWrap, i.uv * 0.22 + i.seed * 7.31, 0).b;
-        alpha *= disk * disk * lerp(0.45, 1.25, n);
+        alpha *= disk * disk * lerp(0.4, 1.15, n);
         softness = 1.5;
     }
     else if (i.type == PT_DROPLET)
