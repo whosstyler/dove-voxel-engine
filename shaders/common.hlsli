@@ -44,6 +44,10 @@ static const float3 FACE_NORMALS[6] = {
 #define VFLAG_WAVING_PLANT 2
 #define VFLAG_WATER 4
 #define VFLAG_FALLING 8
+// Overcast attenuation already applied to gSunColor on the CPU (Renderer.cpp uses the same formula):
+// gSunColor = clearSunColor * SunCloudAttenuation(). Divide by it to recover the clear-sky sun.
+float SunCloudAttenuation() { return 1.0 - 0.8 * smoothstep(0.45, 1.0, gWeather.z); }
+
 // Extra packed bits (see src/world/Mesh.h)
 #define VBIT_PLANT (1u << 25)   // cross-plant geometry: two-sided foliage lighting / translucency
 #define VBIT_FOLIAGE (1u << 26) // grass tops, leaves, plants: receive natural colour variation

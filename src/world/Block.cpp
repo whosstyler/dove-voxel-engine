@@ -29,6 +29,7 @@ BlockInfo Plant(const char* name, T tex)
 {
     BlockInfo b = Cube(name, RenderType::Cross, tex, false);
     b.waving = true;
+    b.foliageFaces = 0x3F;
     return b;
 }
 
@@ -36,6 +37,7 @@ BlockInfo Leaves(const char* name, T tex)
 {
     BlockInfo b = Cube(name, RenderType::Cutout, tex);
     b.waving = true;
+    b.foliageFaces = 0x3F;
     return b;
 }
 
@@ -47,7 +49,9 @@ std::array<BlockInfo, static_cast<size_t>(BlockId::Count)> BuildTable()
     set(BlockId::Air, BlockInfo{});
     set(BlockId::Stone, Cube("Stone", RenderType::Opaque, T::Stone));
     set(BlockId::Dirt, Cube("Dirt", RenderType::Opaque, T::Dirt));
-    set(BlockId::Grass, Column("Grass", T::GrassSide, T::GrassTop, T::Dirt));
+    BlockInfo grass = Column("Grass", T::GrassSide, T::GrassTop, T::Dirt);
+    grass.foliageFaces = 1u << FACE_POS_Y;
+    set(BlockId::Grass, grass);
     set(BlockId::Sand, Cube("Sand", RenderType::Opaque, T::Sand));
     set(BlockId::Gravel, Cube("Gravel", RenderType::Opaque, T::Gravel));
 

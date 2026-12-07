@@ -105,6 +105,7 @@ struct BlockInfo
     bool opaque = false;  // fully hides neighbouring faces and blocks light
     bool waving = false;  // sways in the wind (leaves, plants)
     uint8_t emission = 0; // block light 0..15
+    uint8_t foliageFaces = 0; // bitmask (1 << Face) of faces that get natural foliage colour variation (VBIT_FOLIAGE)
     TextureId tex[FACE_COUNT] = {}; // per face in Face order
 };
 

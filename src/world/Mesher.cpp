@@ -63,6 +63,7 @@ struct Tables
     uint8_t emission[256] = {};
     uint8_t leaves[256] = {};   // cutout + waving
     uint8_t waving[256] = {};
+    uint8_t foliage[256] = {};  // BlockInfo::foliageFaces
     uint8_t tex[256][6] = {};
     int faceOff[6] = {};        // flat scratch-index offset of the neighbour in each face direction
     int vtxOff[6][4][4] = {};   // per face/corner: offsets of {face-side cell, side1, side2, corner} cells
@@ -81,6 +82,7 @@ struct Tables
             opaque[id] = b.opaque ? 1 : 0;
             emission[id] = b.emission;
             waving[id] = b.waving ? 1 : 0;
+            foliage[id] = b.foliageFaces;
             leaves[id] = (b.render == RenderType::Cutout && b.waving) ? 1 : 0;
             atten[id] = (leaves[id] || b.render == RenderType::Water) ? 1 : 0;
             for (int f = 0; f < 6; ++f) tex[id][f] = static_cast<uint8_t>(b.tex[f]);
@@ -339,7 +341,7 @@ inline void PushQuad(MeshBuffers& buf, const ChunkVertex (&v)[4], bool flip)
 }
 
 void EmitCubeFace(const Ctx& c, MeshBuffers& buf, int face, int i, int lx, int ly, int lz, uint32_t tex,
-                  uint32_t flags)
+                  uint32_t flags, uint32_t extraBits = 0)
 {
     ChunkVertex v[4];
     VLight l[4];
@@ -353,7 +355,7 @@ void EmitCubeFace(const Ctx& c, MeshBuffers& buf, int face, int i, int lx, int l
         v[k].uv[0] = kCornerUV[k][0];
         v[k].uv[1] = kCornerUV[k][1];
         v[k].flow[0] = v[k].flow[1] = 0.0f;
-        v[k].packed = PackVertex(static_cast<uint32_t>(face), l[k].ao, tex, flags, l[k].sky, l[k].blk);
+        v[k].packed = PackVertex(static_cast<uint32_t>(face), l[k].ao, tex, flags, l[k].sky, l[k].blk) | extraBits;
     }
     // Split along the diagonal joining the brighter pair of corners (avoids AO anisotropy artifacts).
     PushQuad(buf, v, (l[0].ao + l[2].ao) < (l[1].ao + l[3].ao));
@@ -391,6 +393,7 @@ void EmitCross(const Ctx& c, MeshBuffers& buf, BlockId id, int i, int lx, int ly
     bool waving = c.tb.waving[static_cast<int>(id)] != 0;
     uint32_t sky = c.sky[i], blk = c.blk[i];
     uint32_t topFlags = waving ? VFLAG_WAVING_PLANT : 0;
+    uint32_t extraBits = VBIT_PLANT | (c.tb.foliage[static_cast<int>(id)] ? VBIT_FOLIAGE : 0u);
 
     for (int q = 0; q < 2; ++q)
     {
@@ -408,7 +411,7 @@ void EmitCross(const Ctx& c, MeshBuffers& buf, BlockId id, int i, int lx, int ly
             v[k].uv[1] = kCornerUV[k][1];
             v[k].flow[0] = v[k].flow[1] = 0.0f;
             bool top = (k == 1 || k == 2);
-            v[k].packed = PackVertex(FACE_POS_Y, 3, tex, top ? topFlags : 0u, sky, blk);
+            v[k].packed = PackVertex(FACE_POS_Y, 3, tex, top ? topFlags : 0u, sky, blk) | extraBits;
         }
         PushQuad(buf, v, false);
     }
@@ -619,7 +622,8 @@ void BuildChunkMesh(const MeshInput& input, ChunkMesh& out)
                     for (int f = 0; f < 6; ++f)
                     {
                         if (opq[i + tb.faceOff[f]]) continue;
-                        EmitCubeFace(c, out.opaque, f, i, x, y, z, tb.tex[id][f], 0);
+                        EmitCubeFace(c, out.opaque, f, i, x, y, z, tb.tex[id][f], 0,
+                                     ((tb.foliage[id] >> f) & 1u) ? VBIT_FOLIAGE : 0u);
                     }
                     break;
 
@@ -645,7 +649,8 @@ void BuildChunkMesh(const MeshInput& input, ChunkMesh& out)
                         int n = i + tb.faceOff[f];
                         if (opq[n]) continue;
                         if (!leaves && ids[n] == id) continue;
-                        EmitCubeFace(c, out.cutout, f, i, x, y, z, tb.tex[id][f], flags);
+                        EmitCubeFace(c, out.cutout, f, i, x, y, z, tb.tex[id][f], flags,
+                                     ((tb.foliage[id] >> f) & 1u) ? VBIT_FOLIAGE : 0u);
                     }
                     break;
                 }

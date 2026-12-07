@@ -49,6 +49,14 @@ float3 SkySunTransmit(float sunY, float k)
 
 float SkySunIntensity() { return SkyLuma(gSunColor.rgb); }
 
+// Fraction of direct sunlight that reaches the ground through the cloud layer at worldPos (1 = clear).
+// Terrain/water multiply their direct sun term by it (moving cloud shadows). Contract stub: the sky owner
+// replaces it with a cheap 2D lookup matching the rendered clouds.
+float CloudShadow(float3 worldPos)
+{
+    return 1.0;
+}
+
 // Procedural twilight: pink/orange band on the horizon around the sun azimuth, deep blue-violet above it.
 float3 SkyTwilight(float3 v, float mu)
 {

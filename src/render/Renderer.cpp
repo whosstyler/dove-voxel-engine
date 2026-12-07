@@ -563,7 +563,9 @@ struct Renderer::Impl
         const float sunIntensity = SmoothStepF(-0.04f, 0.12f, elev);
         const float warmth = 1.0f - SmoothStepF(0.0f, 0.45f, elev);
         const Vec3 sunTint = Lerp(Vec3(1.0f, 0.975f, 0.925f), Vec3(1.0f, 0.63f, 0.36f), warmth);
-        const Vec3 sunColor = sunTint * (2.7f * sunIntensity);
+        // Overcast: same formula as SunCloudAttenuation() in common.hlsli.
+        const float cloudAtten = 1.0f - 0.8f * SmoothStepF(0.45f, 1.0f, Clamp(f.cloudCover, 0.0f, 1.0f));
+        const Vec3 sunColor = sunTint * (2.7f * sunIntensity * cloudAtten);
         const float moonIntensity = 0.2f * SmoothStepF(-0.04f, 0.12f, moonDir.y);
         const float dayFactor = SmoothStepF(-0.12f, 0.18f, elev);
 
@@ -574,7 +576,7 @@ struct Renderer::Impl
         ambient = ambient * Lerp(Vec3(1.0f, 1.0f, 1.0f), Vec3(1.12f, 0.86f, 0.74f), sunset * 0.6f);
 
         fc.sunDir = XMFLOAT4(sunDir.x, sunDir.y, sunDir.z, elev);
-        fc.sunColor = XMFLOAT4(sunColor.x, sunColor.y, sunColor.z, sunIntensity * 2.7f);
+        fc.sunColor = XMFLOAT4(sunColor.x, sunColor.y, sunColor.z, sunIntensity * 2.7f * cloudAtten);
         fc.moonDir = XMFLOAT4(moonDir.x, moonDir.y, moonDir.z, moonIntensity);
         fc.ambientColor = XMFLOAT4(ambient.x, ambient.y, ambient.z, 0.0f);
 
