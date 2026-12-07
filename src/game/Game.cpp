@@ -9,6 +9,7 @@
 #include "audio/Audio.h"
 #include "audio/SoundCue.h"
 #include "core/Log.h"
+#include "game/AdventureApi.h"
 #include "game/Particles.h"
 #include "game/Player.h"
 #include "game/SaveFile.h"
@@ -591,6 +592,8 @@ int Game::GiveItem(ItemId id, int count, bool toast)
 void Game::HurtPlayer(float amount, const Vec3& from, float knockback)
 {
     if (m_stats.invuln > 0.0f || m_stats.fainted || amount <= 0.0f) return;
+    if (auto* combat = dynamic_cast<ICombat*>(FindSystem("CombatSystem")))
+        amount *= 1.0f - std::clamp(combat->PlayerDefense(m_ctx), 0.0f, 0.8f);
     m_stats.health = std::max(0.0f, m_stats.health - amount);
     m_stats.invuln = 0.6f;
     m_stats.hurtFlash = 1.0f;
