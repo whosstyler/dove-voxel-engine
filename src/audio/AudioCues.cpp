@@ -1245,7 +1245,7 @@ struct Table
         Add("ui.coin|ui.buy|ui.sell", UiCoin, 0, 1.0f, 0.25f, 2, 3);
         Add("ui.error|ui.deny", UiError, 0, 1.0f, 0.1f, 2, 2);
         Add("ui.toast|ui.notify", UiToast, 0, 1.0f, 0.3f, 2, 2);
-        Add("ui.quest|ui.complete", UiQuest, 0, 1.0f, 0.35f, 2, 2);
+        Add("ui.quest|ui.complete|quest|quest.complete", UiQuest, 0, 1.0f, 0.35f, 2, 2);
         Add("ui.discover|ui.collect", UiDiscover, 0, 1.0f, 0.5f, 2, 2);
         Add("ui.levelup|ui.achievement", UiLevelUp, 0, 1.0f, 0.4f, 2, 2);
         // ---- items ----

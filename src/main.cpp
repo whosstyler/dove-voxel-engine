@@ -464,7 +464,13 @@ int main(int argc, char** argv)
 
         renderer.RenderFrame(fp, game->Particles());
 
-        if (opt.maxFrames >= 0 && framesAfterLoad > opt.maxFrames) break;
+        if (opt.maxFrames >= 0 && framesAfterLoad > opt.maxFrames)
+        {
+            // Automated save/load round trips: VOXEL_SAVE_AT_END=<slot> saves before exiting.
+            if (const char* slot = std::getenv("VOXEL_SAVE_AT_END"); slot && *slot)
+                std::printf("Save '%s' at end: %s\n", slot, game->Save(slot) ? "ok" : "FAILED");
+            break;
+        }
 
         // ---- Window title stats ----
         ++fpsFrames;
